@@ -1,0 +1,655 @@
+import JSZip from "jszip";
+import * as XLSX from "xlsx";
+import {
+  APPROVED_TOPICS,
+  DiagramFormat,
+  EXCEL_HEADERS,
+  QuestionRow,
+} from "../data/physicsPresets";
+
+export interface ValidationIssue {
+  rowNumber: number;
+  questionId: string;
+  column: string;
+  severity: "error" | "warning";
+  message: string;
+}
+
+export function parseQuestionId(rawId: string): {
+  prefix: string;
+  num: number;
+  pad: number;
+} {
+  const cleaned = (rawId || "Q001").trim();
+  const match = cleaned.match(/^([A-Za-z]*)(\d+)$/);
+  if (!match) {
+    return { prefix: "Q", num: 1, pad: 3 };
+  }
+  return {
+    prefix: match[1] || "Q",
+    num: parseInt(match[2], 10) || 1,
+    pad: Math.max(match[2].length, 3),
+  };
+}
+
+export function formatQuestionId(
+  prefix: string,
+  num: number,
+  pad: number
+): string {
+  return `${prefix}${String(num).padStart(pad, "0")}`;
+}
+
+/**
+ * Dynamically re-sequences all unique Question_IDs starting from `startId` (+1 sequential)
+ * and renames all linked diagram filenames (<Question_ID>.svg, <Question_ID>_A.svg, etc.)
+ * in both the rows and the SVG dictionary.
+ */
+export function resequenceDataset(
+  questions: QuestionRow[],
+  svgs: Record<string, string>,
+  startId: string
+): { questions: QuestionRow[]; svgs: Record<string, string>; endId: string } {
+  const { prefix, num: startNum, pad } = parseQuestionId(startId);
+
+  // Map old unique Question_IDs in order of appearance to new sequential Question_IDs
+  const oldToNewQid = new Map<string, string>();
+  let counter = 0;
+  for (const q of questions) {
+    if (!oldToNewQid.has(q.Question_ID)) {
+      oldToNewQid.set(
+        q.Question_ID,
+        formatQuestionId(prefix, startNum + counter, pad)
+      );
+      counter++;
+    }
+  }
+
+  const endId =
+    counter > 0
+      ? formatQuestionId(prefix, startNum + counter - 1, pad)
+      : formatQuestionId(prefix, startNum, pad);
+
+  const remapImageFilename = (
+    filename: string,
+    oldQid: string,
+    newQid: string
+  ): string => {
+    if (!filename || !filename.trim()) return "";
+    const trimmed = filename.trim();
+    if (trimmed.toUpperCase().startsWith(oldQid.toUpperCase())) {
+      return newQid + trimmed.slice(oldQid.length);
+    }
+    return trimmed.replace(/^Q\d+/i, newQid);
+  };
+
+  const newSvgs: Record<string, string> = {};
+  const renamedFileMap = new Map<string, string>();
+
+  const newQuestions = questions.map((q) => {
+    const oldQid = q.Question_ID;
+    const newQid = oldToNewQid.get(oldQid) || oldQid;
+
+    const mapField = (val: string) => {
+      if (!val) return "";
+      const newVal = remapImageFilename(val, oldQid, newQid);
+      const oldSvgKey = val.replace(/\.(svg|png)$/i, ".svg");
+      const newSvgKey = newVal.replace(/\.(svg|png)$/i, ".svg");
+      renamedFileMap.set(oldSvgKey, newSvgKey);
+      return newVal;
+    };
+
+    return {
+      ...q,
+      Question_ID: newQid,
+      Image_File: mapField(q.Image_File),
+      OptA_Image_File: mapField(q.OptA_Image_File),
+      OptB_Image_File: mapField(q.OptB_Image_File),
+      OptC_Image_File: mapField(q.OptC_Image_File),
+      OptD_Image_File: mapField(q.OptD_Image_File),
+      Explanation_Image_File: mapField(q.Explanation_Image_File),
+    };
+  });
+
+  for (const [oldKey, xml] of Object.entries(svgs)) {
+    const normalizedOld = oldKey.replace(/\.(svg|png)$/i, ".svg");
+    const mappedNew = renamedFileMap.get(normalizedOld);
+    if (mappedNew) {
+      newSvgs[mappedNew] = xml;
+    } else {
+      // Check if key starts with any oldQid
+      let matched = false;
+      for (const [oldQid, newQid] of oldToNewQid.entries()) {
+        if (normalizedOld.toUpperCase().startsWith(oldQid.toUpperCase())) {
+          const targetKey = newQid + normalizedOld.slice(oldQid.length);
+          newSvgs[targetKey] = xml;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        newSvgs[normalizedOld] = xml;
+      }
+    }
+  }
+
+  return { questions: newQuestions, svgs: newSvgs, endId };
+}
+
+export function getStartAndEndIds(
+  questions: QuestionRow[],
+  fallbackStartId = "Q001"
+): { startId: string; endId: string; uniqueCount: number } {
+  const uniqueIds: string[] = [];
+  for (const q of questions) {
+    if (q.Question_ID && !uniqueIds.includes(q.Question_ID)) {
+      uniqueIds.push(q.Question_ID);
+    }
+  }
+  if (uniqueIds.length === 0) {
+    return { startId: fallbackStartId, endId: fallbackStartId, uniqueCount: 0 };
+  }
+  return {
+    startId: uniqueIds[0],
+    endId: uniqueIds[uniqueIds.length - 1],
+    uniqueCount: uniqueIds.length,
+  };
+}
+
+export function getNextSequentialId(lastId: string): string {
+  const { prefix, num, pad } = parseQuestionId(lastId);
+  return formatQuestionId(prefix, num + 1, pad);
+}
+
+export function buildBundleBaseName(
+  topic: string,
+  difficultyMode: string,
+  startId: string,
+  endId: string
+): string {
+  const safeTopic = topic.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  const safeDiff =
+    difficultyMode === "Mixed 20/60/20"
+      ? "Mixed"
+      : difficultyMode.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return `${safeTopic}_${safeDiff}_${startId}-${endId}`;
+}
+
+export function buildWorkbookFilename(
+  topic: string,
+  difficultyMode: string,
+  startId: string,
+  endId: string
+): string {
+  return `${buildBundleBaseName(topic, difficultyMode, startId, endId)}.xlsx`;
+}
+
+export function buildZipFilename(
+  topic: string,
+  difficultyMode: string,
+  startId: string,
+  endId: string
+): string {
+  return `${buildBundleBaseName(topic, difficultyMode, startId, endId)}.zip`;
+}
+
+export function validateDataset(
+  questions: QuestionRow[],
+  svgs: Record<string, string>,
+  diagramFormat: DiagramFormat,
+  expectedStartId = "Q001",
+  targetSetSize = 20,
+  lockSetSize = false
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  const uniqueQids: string[] = [];
+  const availableSvgBaseNames = new Set(
+    Object.keys(svgs).map((k) => k.replace(/\.(svg|png)$/i, ""))
+  );
+
+  questions.forEach((q, idx) => {
+    const rowNum = idx + 2; // Row 1 is Header
+    if (!uniqueQids.includes(q.Question_ID)) {
+      uniqueQids.push(q.Question_ID);
+    }
+
+    if (!/^Q\d{3,}$/.test(q.Question_ID)) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID || `Row ${rowNum}`,
+        column: "Question_ID",
+        severity: "warning",
+        message: `Question_ID '${q.Question_ID}' should use zero-padded format (e.g., Q001, Q021).`,
+      });
+    }
+
+    if (q.Course !== "JEE Main") {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Course",
+        severity: "error",
+        message: `Course must be exact string 'JEE Main' (found '${q.Course}').`,
+      });
+    }
+
+    if (q.Subject !== "Physics") {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Subject",
+        severity: "error",
+        message: `Subject must be exact string 'Physics' (found '${q.Subject}').`,
+      });
+    }
+
+    if (q.Sub_Subject !== "") {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Sub_Subject",
+        severity: "error",
+        message: `Sub_Subject must be left blank (never write 'None').`,
+      });
+    }
+
+    if (!APPROVED_TOPICS.includes(q.Topic as (typeof APPROVED_TOPICS)[number])) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Topic",
+        severity: "error",
+        message: `Topic '${q.Topic}' is not in the 14 approved GuideExam.pdf topics.`,
+      });
+    }
+
+    if (!["Easy", "Medium", "Hard"].includes(q.Difficulty)) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Difficulty",
+        severity: "error",
+        message: `Difficulty '${q.Difficulty}' must be Easy, Medium, or Hard.`,
+      });
+    }
+
+    if (!["A", "B", "C", "D"].includes(q.Correct_Ans)) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Correct_Ans",
+        severity: "error",
+        message: `Correct_Ans '${q.Correct_Ans}' must be single uppercase A, B, C, or D.`,
+      });
+    }
+
+    const textFields: Array<{ key: keyof QuestionRow; maxLen: number }> = [
+      { key: "Question", maxLen: 1200 },
+      { key: "Option_A", maxLen: 200 },
+      { key: "Option_B", maxLen: 200 },
+      { key: "Option_C", maxLen: 200 },
+      { key: "Option_D", maxLen: 200 },
+      { key: "Explanation", maxLen: 1500 },
+    ];
+
+    for (const tf of textFields) {
+      const val = String(q[tf.key] || "");
+      if (val.toLowerCase().includes("<svg")) {
+        issues.push({
+          rowNumber: rowNum,
+          questionId: q.Question_ID,
+          column: tf.key,
+          severity: "error",
+          message: `Raw <svg> tag detected in ${tf.key}. Causes MySQL 'Data too long' truncation error. Link via *_Image_File column instead.`,
+        });
+      } else if (val.length > tf.maxLen) {
+        issues.push({
+          rowNumber: rowNum,
+          questionId: q.Question_ID,
+          column: tf.key,
+          severity: "error",
+          message: `${tf.key} length (${val.length} chars) exceeds safe VARCHAR limit (${tf.maxLen}).`,
+        });
+      }
+    }
+
+    const imgFields: Array<keyof QuestionRow> = [
+      "Image_File",
+      "OptA_Image_File",
+      "OptB_Image_File",
+      "OptC_Image_File",
+      "OptD_Image_File",
+      "Explanation_Image_File",
+    ];
+
+    for (const imgField of imgFields) {
+      const rawName = String(q[imgField] || "").trim();
+      if (rawName) {
+        const base = rawName.replace(/\.(svg|png)$/i, "");
+        if (!availableSvgBaseNames.has(base)) {
+          issues.push({
+            rowNumber: rowNum,
+            questionId: q.Question_ID,
+            column: imgField,
+            severity: "error",
+            message: `Referenced diagram '${base}.${diagramFormat}' is missing from images.zip bundle.`,
+          });
+        }
+      }
+    }
+  });
+
+  // Verify sequential Question_IDs starting from expectedStartId
+  if (uniqueQids.length > 0 && expectedStartId.trim()) {
+    const { prefix, num: startNum, pad } = parseQuestionId(expectedStartId);
+    uniqueQids.forEach((qid, idx) => {
+      const expectedQid = formatQuestionId(prefix, startNum + idx, pad);
+      if (qid !== expectedQid) {
+        issues.push({
+          rowNumber: idx + 2,
+          questionId: qid,
+          column: "Question_ID",
+          severity: "warning",
+          message: `Expected sequential ID '${expectedQid}' (starting from '${expectedStartId}'), found '${qid}'. Click 'Apply Start ID' to re-sequence.`,
+        });
+      }
+    });
+  }
+
+  if (uniqueQids.length > targetSetSize) {
+    issues.push({
+      rowNumber: 1,
+      questionId: "SET_CAP",
+      column: "Question_ID",
+      severity: "error",
+      message: `Set contains ${uniqueQids.length} unique Question_IDs, exceeding Admin Target Set Size (${targetSetSize} questions).`,
+    });
+  } else if (lockSetSize && uniqueQids.length < targetSetSize) {
+    const remaining = targetSetSize - uniqueQids.length;
+    issues.push({
+      rowNumber: 1,
+      questionId: "SET_LOCK",
+      column: "Question_ID",
+      severity: "warning",
+      message: `Admin Target Set Size is locked at ${targetSetSize} questions (${uniqueQids.length}/${targetSetSize} collected). Upload image/PDF for the remaining ${remaining} question(s) to finalize the ${targetSetSize}-question set.`,
+    });
+  }
+
+  return issues;
+}
+
+export function formatFilenameForMode(
+  filename: string,
+  diagramFormat: DiagramFormat
+): string {
+  if (!filename || !filename.trim()) return "";
+  const base = filename.trim().replace(/\.(svg|png)$/i, "");
+  return `${base}.${diagramFormat}`;
+}
+
+export function buildRowsForExport(
+  questions: QuestionRow[],
+  diagramFormat: DiagramFormat
+): string[][] {
+  return questions.map((q) => [
+    q.Question_ID,
+    q.Course,
+    q.Subject,
+    q.Sub_Subject,
+    q.Topic,
+    q.Difficulty,
+    q.Language,
+    q.Question.replace(/[\r\n\t]+/g, " ").trim(),
+    q.Option_A.replace(/[\r\n\t]+/g, " ").trim(),
+    q.Option_B.replace(/[\r\n\t]+/g, " ").trim(),
+    q.Option_C.replace(/[\r\n\t]+/g, " ").trim(),
+    q.Option_D.replace(/[\r\n\t]+/g, " ").trim(),
+    q.Correct_Ans,
+    q.Explanation.replace(/[\r\n\t]+/g, " ").trim(),
+    formatFilenameForMode(q.Image_File, diagramFormat),
+    formatFilenameForMode(q.OptA_Image_File, diagramFormat),
+    formatFilenameForMode(q.OptB_Image_File, diagramFormat),
+    formatFilenameForMode(q.OptC_Image_File, diagramFormat),
+    formatFilenameForMode(q.OptD_Image_File, diagramFormat),
+    formatFilenameForMode(q.Explanation_Image_File, diagramFormat),
+    q.Also_Link_Courses.replace(/[\r\n\t]+/g, " ").trim(),
+  ]);
+}
+
+export function buildTsvString(
+  questions: QuestionRow[],
+  diagramFormat: DiagramFormat,
+  includeHeader = true
+): string {
+  const rows = buildRowsForExport(questions, diagramFormat);
+  const lines = rows.map((r) => r.join("\t"));
+  if (includeHeader) {
+    return [EXCEL_HEADERS.join("\t"), ...lines].join("\n");
+  }
+  return lines.join("\n");
+}
+
+export function downloadExcelWorkbook(
+  questions: QuestionRow[],
+  topic: string,
+  difficultyMode: string,
+  diagramFormat: DiagramFormat,
+  fallbackStartId = "Q001"
+): string {
+  const aoa: string[][] = [
+    [...EXCEL_HEADERS],
+    ...buildRowsForExport(questions, diagramFormat),
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws["!cols"] = [
+    { wch: 12 }, // Question_ID
+    { wch: 12 }, // Course
+    { wch: 10 }, // Subject
+    { wch: 12 }, // Sub_Subject
+    { wch: 28 }, // Topic
+    { wch: 12 }, // Difficulty
+    { wch: 10 }, // Language
+    { wch: 55 }, // Question
+    { wch: 24 }, // Option_A
+    { wch: 24 }, // Option_B
+    { wch: 24 }, // Option_C
+    { wch: 24 }, // Option_D
+    { wch: 12 }, // Correct_Ans
+    { wch: 55 }, // Explanation
+    { wch: 16 }, // Image_File
+    { wch: 16 }, // OptA_Image_File
+    { wch: 16 }, // OptB_Image_File
+    { wch: 16 }, // OptC_Image_File
+    { wch: 16 }, // OptD_Image_File
+    { wch: 20 }, // Explanation_Image_File
+    { wch: 18 }, // Also_Link_Courses
+  ];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Template");
+
+  const { startId, endId } = getStartAndEndIds(questions, fallbackStartId);
+  const filename = buildWorkbookFilename(
+    topic,
+    difficultyMode,
+    startId,
+    endId
+  );
+  XLSX.writeFile(wb, filename);
+  return filename;
+}
+
+async function svgToPngBlob(svgXml: string, scale = 2): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgXml, "image/svg+xml");
+    const svgEl = doc.documentElement;
+    let width = parseFloat(svgEl.getAttribute("width") || "400");
+    let height = parseFloat(svgEl.getAttribute("height") || "240");
+    const viewBox = svgEl.getAttribute("viewBox");
+    if ((!width || !height) && viewBox) {
+      const parts = viewBox.split(/[\s,]+/).map(Number);
+      if (parts.length === 4) {
+        width = parts[2];
+        height = parts[3];
+      }
+    }
+
+    const svgBlob = new Blob([svgXml], {
+      type: "image/svg+xml;charset=utf-8",
+    });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        reject(new Error("Canvas 2D context unavailable"));
+        return;
+      }
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("PNG conversion failed"));
+      }, "image/png");
+    };
+    img.onerror = (err) => {
+      URL.revokeObjectURL(url);
+      reject(err);
+    };
+    img.src = url;
+  });
+}
+
+export async function downloadImagesZip(
+  svgs: Record<string, string>,
+  diagramFormat: DiagramFormat,
+  zipFilename = "images.zip"
+): Promise<void> {
+  const zip = new JSZip();
+  const entries = Object.entries(svgs);
+
+  for (const [rawName, svgXml] of entries) {
+    const base = rawName.replace(/\.(svg|png)$/i, "");
+    if (diagramFormat === "png") {
+      const pngBlob = await svgToPngBlob(svgXml, 2);
+      zip.file(`${base}.png`, pngBlob);
+    } else {
+      zip.file(`${base}.svg`, svgXml);
+    }
+  }
+
+  const content = await zip.generateAsync({ type: "blob" });
+  const url = URL.createObjectURL(content);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = zipFilename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Strips script tags, foreignObject, event handlers, and unsafe URLs from SVG markup
+ * before rendering inside the browser preview.
+ */
+export function sanitizeSvgXml(rawSvg: string): string {
+  if (!rawSvg || typeof rawSvg !== "string") return "";
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawSvg, "image/svg+xml");
+    const root = doc.documentElement;
+    if (!root || root.nodeName.toLowerCase() !== "svg") {
+      return "";
+    }
+    const blockedTags = new Set([
+      "script",
+      "foreignobject",
+      "iframe",
+      "object",
+      "embed",
+      "audio",
+      "video",
+      "link",
+      "meta",
+    ]);
+    const walk = (el: Element) => {
+      const children = Array.from(el.children);
+      for (const child of children) {
+        if (blockedTags.has(child.tagName.toLowerCase())) {
+          child.remove();
+        } else {
+          walk(child);
+        }
+      }
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value.trim().toLowerCase();
+        if (name.startsWith("on")) {
+          el.removeAttribute(attr.name);
+        } else if (
+          (name === "href" || name === "xlink:href" || name === "src") &&
+          !val.startsWith("#")
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    };
+    walk(root);
+    return new XMLSerializer().serializeToString(root);
+  } catch {
+    return "";
+  }
+}
+
+export function buildExcelWorkbookBase64(
+  questions: QuestionRow[],
+  topic: string,
+  difficultyMode: string,
+  diagramFormat: DiagramFormat,
+  fallbackStartId = "Q001"
+): { filename: string; base64: string } {
+  const aoa: string[][] = [
+    [...EXCEL_HEADERS],
+    ...buildRowsForExport(questions, diagramFormat),
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Template");
+
+  const { startId, endId } = getStartAndEndIds(questions, fallbackStartId);
+  const filename = buildWorkbookFilename(
+    topic,
+    difficultyMode,
+    startId,
+    endId
+  );
+  const base64 = XLSX.write(wb, { type: "base64", bookType: "xlsx" });
+  return { filename, base64 };
+}
+
+export async function buildImagesZipBase64(
+  svgs: Record<string, string>,
+  diagramFormat: DiagramFormat
+): Promise<string> {
+  const zip = new JSZip();
+  for (const [rawName, svgXml] of Object.entries(svgs)) {
+    const base = rawName.replace(/\.(svg|png)$/i, "");
+    if (diagramFormat === "png") {
+      const pngBlob = await svgToPngBlob(svgXml, 2);
+      zip.file(`${base}.png`, pngBlob);
+    } else {
+      zip.file(`${base}.svg`, svgXml);
+    }
+  }
+  return zip.generateAsync({ type: "base64" });
+}
+

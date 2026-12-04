@@ -1,0 +1,6 @@
+{
+  "name": "JEE Main Physics Work Order & SVG Ingestion Studio",
+  "description": "Automated JEE Main Physics MCQ extraction, 21-column Excel template builder, publication-grade SVG diagram studio, and Colab pipeline generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
