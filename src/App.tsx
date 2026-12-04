@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -9,9 +9,12 @@ import {
   FileUp,
   FolderArchive,
   Lock,
+  LogOut,
   Plus,
   RefreshCw,
   Send,
+  Share2,
+  Shield,
   Trash2,
   Unlock,
 } from "lucide-react";
@@ -46,8 +49,18 @@ import {
   sanitizeSvgXml,
   validateDataset,
 } from "./utils/exportUtils";
+import {
+  ChapterIssueRequest,
+  PortalSettingsInfo,
+  SafePortalUser,
+  TopicAssignment,
+} from "./types/portalAuth";
+import { AuthGate } from "./components/AuthGate";
+import { AdminTeamPanel } from "./components/AdminTeamPanel";
+import { ContributorPanel } from "./components/ContributorPanel";
 
 type ActiveTab =
+  | "team-admin"
   | "grid"
   | "telegram"
   | "svg-studio"
@@ -135,6 +148,11 @@ interface GeneratedArchiveSummary {
   source: "telegram" | "studio";
   chatId?: string;
   senderName?: string;
+  createdByUserId?: string;
+  createdByUsername?: string;
+  createdByName?: string;
+  sharedWithAdmin?: boolean;
+  sharedAt?: string;
 }
 
 function parseCaptionHints(caption: string): {
@@ -196,6 +214,37 @@ function triggerBase64Download(
 }
 
 export default function App() {
+  // Multi-User Session Auth (Bearer token held strictly in JS memory, never localStorage)
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
+  const [envAdminPasscodeConfigured, setEnvAdminPasscodeConfigured] =
+    useState<boolean>(false);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<SafePortalUser | null>(null);
+
+  // Role-Scoped Assignments, Chapter Issue Requests & Admin Team Overview
+  const [activeAssignments, setActiveAssignments] = useState<TopicAssignment[]>(
+    []
+  );
+  const [completedAssignments, setCompletedAssignments] = useState<
+    TopicAssignment[]
+  >([]);
+  const [issueRequests, setIssueRequests] = useState<ChapterIssueRequest[]>([]);
+  const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>("");
+  const [portalSettings, setPortalSettings] = useState<PortalSettingsInfo>({
+    botUsername: "",
+    adminTelegramConfigured: false,
+    adminTelegramChatId: "",
+  });
+  const [adminUsers, setAdminUsers] = useState<SafePortalUser[]>([]);
+  const [adminAssignments, setAdminAssignments] = useState<TopicAssignment[]>(
+    []
+  );
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+
+  const isAdmin = currentUser?.role === "admin";
+  const isContributor = currentUser?.role === "contributor";
+
   const [activeTab, setActiveTab] = useState<ActiveTab>("grid");
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     PRESET_BATCHES[0].id
@@ -294,19 +343,128 @@ export default function App() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isZipping, setIsZipping] = useState<boolean>(false);
 
-  const fetchProviderAndInbox = async () => {
+  const authFetch = useCallback(
+    async (url: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers || {});
+      if (authToken) {
+        headers.set("Authorization", `Bearer ${authToken}`);
+      }
+      const res = await fetch(url, { ...init, headers });
+      if (res.status === 401 && authToken) {
+        setAuthToken(null);
+        setCurrentUser(null);
+      }
+      return res;
+    },
+    [authToken]
+  );
+
+  // Check initial auth status (whether first-run Admin setup is needed)
+  useEffect(() => {
+    const checkStatus = async () => {
+      try {
+        const res = await fetch("/api/auth/status");
+        if (res.ok) {
+          const data = await res.json();
+          setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+          setEnvAdminPasscodeConfigured(Boolean(data.envAdminPasscodeConfigured));
+        }
+      } catch {
+        // silent
+      } finally {
+        setAuthReady(true);
+      }
+    };
+    void checkStatus();
+  }, []);
+
+  const fetchAuthProfileAndAdmin = useCallback(
+    async (overrideToken?: string, overrideRole?: "admin" | "contributor") => {
+      const tok = overrideToken ?? authToken;
+      if (!tok) return;
+      const headers = { Authorization: `Bearer ${tok}` };
+      try {
+        const meRes = await fetch("/api/auth/me", { headers });
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          setCurrentUser(meData.user);
+          const actList: TopicAssignment[] = meData.activeAssignments || [];
+          setActiveAssignments(actList);
+          setCompletedAssignments(meData.completedAssignments || []);
+          setIssueRequests(meData.issueRequests || []);
+          if (meData.portalSettings) {
+            setPortalSettings(meData.portalSettings);
+          }
+          if (meData.adminSetRules) {
+            setNextGlobalStartId(meData.adminSetRules.nextGlobalStartId);
+            if (meData.user?.role === "contributor") {
+              setStartId((prev) =>
+                prev === "Q001" ? meData.adminSetRules.nextGlobalStartId : prev
+              );
+            }
+          }
+          if (meData.user?.role === "contributor") {
+            if (actList.length > 0) {
+              setSelectedAssignmentId((prevId) => {
+                const stillValid = actList.find((a) => a.id === prevId);
+                const chosen = stillValid || actList[0];
+                setTopic(chosen.topic);
+                setDifficultyMode(chosen.difficultyMode);
+                setLanguageMode(chosen.languageMode);
+                setTargetSetSize(chosen.targetSetSize);
+                setLockSetSize(true);
+                return chosen.id;
+              });
+            } else {
+              setSelectedAssignmentId("");
+            }
+          }
+        }
+
+        const role = overrideRole ?? currentUser?.role;
+        if (role === "admin") {
+          const admRes = await fetch("/api/admin/overview", { headers });
+          if (admRes.ok) {
+            const admData = await admRes.json();
+            setAdminUsers(admData.users || []);
+            setAdminAssignments(admData.assignments || []);
+            setIssueRequests(admData.issueRequests || []);
+            if (admData.portalSettings) {
+              setPortalSettings({
+                botUsername: admData.portalSettings.botUsername || "",
+                adminTelegramConfigured: Boolean(
+                  admData.portalSettings.adminTelegramChatId
+                ),
+                adminTelegramChatId:
+                  admData.portalSettings.adminTelegramChatId || "",
+              });
+            }
+          }
+        }
+      } catch {
+        // silent
+      }
+    },
+    [authToken, currentUser?.role]
+  );
+
+  const fetchProviderAndInbox = useCallback(async () => {
+    if (!authToken || !currentUser) return;
     try {
-      const [provRes, inboxRes, teamRes, rulesRes] = await Promise.all([
-        fetch("/api/providers"),
-        fetch("/api/telegram/inbox"),
-        fetch("/api/telegram/team-access"),
-        fetch("/api/admin-rules"),
-      ]);
-      if (provRes.ok) {
+      const requests: Promise<Response>[] = [
+        authFetch("/api/providers"),
+        authFetch("/api/telegram/inbox"),
+        authFetch("/api/admin-rules"),
+      ];
+      if (currentUser.role === "admin") {
+        requests.push(authFetch("/api/telegram/team-access"));
+      }
+      const [provRes, inboxRes, rulesRes, teamRes] = await Promise.all(requests);
+      if (provRes?.ok) {
         const provData = (await provRes.json()) as ProviderStatus;
         setProviderStatus(provData);
       }
-      if (inboxRes.ok) {
+      if (inboxRes?.ok) {
         const inboxData = (await inboxRes.json()) as {
           items: TelegramInboxMeta[];
         };
@@ -315,7 +473,7 @@ export default function App() {
           setLastTelegramChatId(inboxData.items[0].chatId);
         }
       }
-      if (teamRes.ok) {
+      if (teamRes?.ok) {
         const teamData = (await teamRes.json()) as {
           restrictEnabled: boolean;
           members: TeamMemberEntry[];
@@ -325,16 +483,18 @@ export default function App() {
         setTeamMembers(teamData.members || []);
         setTeamEnvString(teamData.envString || "");
       }
-      if (rulesRes.ok) {
+      if (rulesRes?.ok) {
         const rulesData = (await rulesRes.json()) as {
           adminSetRules: AdminSetRulesState;
           accumulators: TelegramAccumulatorSummary[];
           archives: GeneratedArchiveSummary[];
         };
         if (rulesData.adminSetRules) {
-          setTargetSetSize(rulesData.adminSetRules.targetSetSize);
-          setCustomSetSizeInput(String(rulesData.adminSetRules.targetSetSize));
-          setLockSetSize(rulesData.adminSetRules.lockSetSize);
+          if (currentUser.role === "admin") {
+            setTargetSetSize(rulesData.adminSetRules.targetSetSize);
+            setCustomSetSizeInput(String(rulesData.adminSetRules.targetSetSize));
+            setLockSetSize(rulesData.adminSetRules.lockSetSize);
+          }
           setNextGlobalStartId(rulesData.adminSetRules.nextGlobalStartId);
         }
         setTelegramAccumulators(rulesData.accumulators || []);
@@ -343,16 +503,68 @@ export default function App() {
     } catch {
       // silent fetch fallback
     }
+  }, [authToken, currentUser, authFetch, lastTelegramChatId]);
+
+  const handleAuthenticated = (token: string, user: SafePortalUser) => {
+    setAuthToken(token);
+    setCurrentUser(user);
+    setNeedsAdminSetup(false);
+    setShareFeedback(null);
+    setAccumulationNotice(null);
+    if (user.role === "contributor") {
+      // Contributors start with a clean empty grid locked strictly to their assigned chapters
+      setQuestions([]);
+      setSvgs({});
+      setSelectedQid("");
+      setSelectedSvgKey("");
+      setSelectedPresetId("blank-workspace");
+      setActiveTab("grid");
+    } else {
+      setActiveTab("team-admin");
+    }
+    void fetchAuthProfileAndAdmin(token, user.role);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await authFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    setAuthToken(null);
+    setCurrentUser(null);
+    setActiveAssignments([]);
+    setCompletedAssignments([]);
+    setIssueRequests([]);
+    setGeneratedArchives([]);
+    setTelegramItems([]);
+  };
+
+  const handleSelectContributorAssignment = (assignment: TopicAssignment) => {
+    setSelectedAssignmentId(assignment.id);
+    setTopic(assignment.topic);
+    setDifficultyMode(assignment.difficultyMode);
+    setLanguageMode(assignment.languageMode);
+    setTargetSetSize(assignment.targetSetSize);
+    setLockSetSize(true);
+    setStartId(nextGlobalStartId);
+    setQuestions([]);
+    setSvgs({});
+    setSelectedQid("");
+    setStudioAccumulating(false);
+    setAccumulationNotice(null);
   };
 
   useEffect(() => {
-    fetchProviderAndInbox();
+    if (!authToken || !currentUser) return;
+    void fetchProviderAndInbox();
+    void fetchAuthProfileAndAdmin();
     const interval = setInterval(() => {
-      fetchProviderAndInbox();
-    }, 5000);
+      void fetchProviderAndInbox();
+      void fetchAuthProfileAndAdmin();
+    }, 6000);
     return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authToken, currentUser?.id, fetchProviderAndInbox, fetchAuthProfileAndAdmin]);
 
   const handleUpdateAdminRules = async (updates: {
     targetSetSize?: number;
@@ -361,8 +573,9 @@ export default function App() {
     action?: "flush-accumulator" | "clear-accumulator";
     chatId?: string;
   }) => {
+    if (!isAdmin) return;
     try {
-      const res = await fetch("/api/admin-rules", {
+      const res = await authFetch("/api/admin-rules", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(updates),
@@ -489,6 +702,11 @@ export default function App() {
     [questions, startId]
   );
 
+  const enforceFixedCount = isContributor || lockSetSize;
+  const remainingQuestionsNeeded = Math.max(0, targetSetSize - uniqueCount);
+  const isBlockedByFixedCount =
+    enforceFixedCount && uniqueCount < targetSetSize;
+
   const dynamicBaseName = useMemo(
     () =>
       buildBundleBaseName(topic, difficultyMode, actualStartId, actualEndId),
@@ -582,6 +800,7 @@ export default function App() {
   };
 
   const handleRemoveUploadedFile = (index: number) => {
+    if (!isAdmin) return;
     setUploadedFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
@@ -594,32 +813,9 @@ export default function App() {
   ) => {
     if (qList.length === 0) return;
     setIsSavingArchive(true);
+    setExtractError(null);
     try {
-      const { startId: sId, endId: eId } = getStartAndEndIds(qList, startId);
-      const matchingZipName = buildZipFilename(
-        setTopicName,
-        setDiffMode,
-        sId,
-        eId
-      );
-
-      if (alsoDownloadFiles) {
-        downloadExcelWorkbook(
-          qList,
-          setTopicName,
-          setDiffMode,
-          diagramFormat,
-          sId
-        );
-        setIsZipping(true);
-        try {
-          await downloadImagesZip(svgMap, diagramFormat, matchingZipName);
-        } finally {
-          setIsZipping(false);
-        }
-      }
-
-      const res = await fetch("/api/archives/save", {
+      const res = await authFetch("/api/archives/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -627,16 +823,105 @@ export default function App() {
           svgs: svgMap,
           topic: setTopicName,
           difficultyMode: setDiffMode,
+          assignmentId: isContributor ? selectedAssignmentId || undefined : undefined,
+          shareWithAdmin: true,
         }),
       });
       const data = await res.json();
-      if (res.ok && data.nextStartId) {
+      if (!res.ok) {
+        throw new Error(data.error || "Could not archive and share question set.");
+      }
+
+      // Download the server-finalized files so Question_IDs are 100% globally unique and matching!
+      if (alsoDownloadFiles) {
+        if (data.archive?.xlsxBase64 && data.archive?.zipBase64) {
+          triggerBase64Download(
+            data.archive.xlsxBase64,
+            data.archive.xlsxFilename,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          );
+          triggerBase64Download(
+            data.archive.zipBase64,
+            data.archive.zipFilename,
+            "application/zip"
+          );
+        } else {
+          const { startId: sId, endId: eId } = getStartAndEndIds(qList, startId);
+          const matchingZipName = buildZipFilename(
+            setTopicName,
+            setDiffMode,
+            sId,
+            eId
+          );
+          downloadExcelWorkbook(
+            qList,
+            setTopicName,
+            setDiffMode,
+            diagramFormat,
+            sId
+          );
+          setIsZipping(true);
+          try {
+            await downloadImagesZip(svgMap, diagramFormat, matchingZipName);
+          } finally {
+            setIsZipping(false);
+          }
+        }
+      }
+
+      if (data.nextStartId) {
         setNextGlobalStartId(data.nextStartId);
         setStartId(data.nextStartId);
-        await fetchProviderAndInbox();
       }
+
+      if (data.completedAssignment) {
+        setQuestions([]);
+        setSvgs({});
+        setSelectedQid("");
+        setStudioAccumulating(false);
+        setAccumulationNotice(
+          `Chapter "${data.completedAssignment.topic}" is DONE (${data.archive.uniqueQuestionCount} Qs), automatically removed from your active chapters, downloaded (${data.archive.xlsxFilename} + ${data.archive.zipFilename}), and saved in the shared portal archive!`
+        );
+      }
+
+      await Promise.all([fetchProviderAndInbox(), fetchAuthProfileAndAdmin()]);
+      return {
+        ok: true,
+        completedAssignment: data.completedAssignment as
+          | { topic: string }
+          | undefined,
+        archive: data.archive as
+          | { xlsxFilename: string; zipFilename: string }
+          | undefined,
+        nextStartId: data.nextStartId as string | undefined,
+      };
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Failed to save & share set."
+      );
+      return { ok: false };
     } finally {
       setIsSavingArchive(false);
+    }
+  };
+
+  const handleShareArchiveWithAdmin = async (archiveId: string) => {
+    setShareFeedback(null);
+    try {
+      const res = await authFetch(
+        `/api/archives/${encodeURIComponent(archiveId)}/share`,
+        { method: "POST" }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not share with Admin.");
+      setShareFeedback(
+        "Shared with Admin in Web Portal! Both .xlsx and .zip are ready to download."
+      );
+      await fetchProviderAndInbox();
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Could not share set with Admin."
+      );
     }
   };
 
@@ -645,7 +930,7 @@ export default function App() {
     mode: "xlsx" | "zip" | "both" | "load"
   ) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/archives/${encodeURIComponent(archiveId)}`
       );
       const data = await res.json();
@@ -693,8 +978,9 @@ export default function App() {
   };
 
   const handleDeleteArchive = async (archiveId: string) => {
+    if (!isAdmin) return;
     try {
-      await fetch(`/api/archives/${encodeURIComponent(archiveId)}`, {
+      await authFetch(`/api/archives/${encodeURIComponent(archiveId)}`, {
         method: "DELETE",
       });
       await fetchProviderAndInbox();
@@ -716,10 +1002,10 @@ export default function App() {
     const targetTopic = override?.topic ?? topic;
     const targetDiff = override?.difficultyMode ?? difficultyMode;
 
-    // Determine whether we are appending to an active partial set (when Lock Set Size is ON)
+    // Determine whether we are appending to an active partial set (when fixed question count lock is active)
     const isAppendingToPartial =
       override?.appendMode ??
-      (lockSetSize &&
+      (enforceFixedCount &&
         studioAccumulating &&
         uniqueCount > 0 &&
         uniqueCount < targetSetSize);
@@ -727,6 +1013,13 @@ export default function App() {
     const effectiveStartId = isAppendingToPartial
       ? getNextSequentialId(actualEndId)
       : override?.startId ?? startId;
+
+    if (isContributor && activeAssignments.length === 0) {
+      setExtractError(
+        "No active chapters in your queue. Use \"Create / Assign Chapter\" above to start a chapter first."
+      );
+      return;
+    }
 
     if (targetFiles.length === 0 && !targetText.trim()) {
       setExtractError(
@@ -738,17 +1031,17 @@ export default function App() {
     setExtractError(null);
 
     try {
-      const res = await fetch("/api/extract-questions", {
+      const res = await authFetch("/api/extract-questions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           files: targetFiles.length > 0 ? targetFiles : undefined,
           rawText: targetText || undefined,
           topic: targetTopic,
-          autoDetectTopic: !override?.topic && !isAppendingToPartial,
+          autoDetectTopic: false,
           difficultyMode: targetDiff,
           languageMode,
-          startId: effectiveStartId,
+          startId: isAppendingToPartial ? effectiveStartId : nextGlobalStartId,
           provider: aiProvider,
         }),
       });
@@ -757,13 +1050,8 @@ export default function App() {
         throw new Error(data.error || "Extraction failed");
       }
 
-      const resolvedTopic: ApprovedTopic = isAppendingToPartial
-        ? topic
-        : data.detectedTopic &&
-          APPROVED_TOPICS.includes(data.detectedTopic as ApprovedTopic)
-        ? (data.detectedTopic as ApprovedTopic)
-        : targetTopic;
-
+      // Strictly lock to the chosen chapter — never drift to another chapter
+      const resolvedTopic: ApprovedTopic = targetTopic;
       setTopic(resolvedTopic);
 
       if (data.usedProvider) {
@@ -858,8 +1146,8 @@ export default function App() {
         setUploadedFiles([]);
         setRawPasteInput("");
 
-        // Check Admin Locked Target Set Size rule
-        if (lockSetSize && combCount < targetSetSize) {
+        // STRICT Fixed Assigned Question Count Rule: NEVER generate files if below targetSetSize!
+        if (enforceFixedCount && combCount < targetSetSize) {
           const remaining = targetSetSize - combCount;
           const nextExpected = getNextSequentialId(combEnd);
           const { prefix, num, pad } = parseQuestionId(combStart);
@@ -868,17 +1156,16 @@ export default function App() {
             num + targetSetSize - 1,
             pad
           );
+          const addedCount = getStartAndEndIds(
+            reseqNew.questions,
+            effectiveStartId
+          ).uniqueCount;
           setStudioAccumulating(true);
           setAccumulationNotice(
-            `Added ${
-              getStartAndEndIds(reseqNew.questions, effectiveStartId)
-                .uniqueCount
-            } question(s) (${reseqNew.questions[0].Question_ID}–${
-              reseqNew.endId
-            }). Locked Set Progress: ${combCount} / ${targetSetSize} collected (${combStart}–${combEnd}). Please upload the next image/PDF for the remaining ${remaining} question(s) (will continue from ${nextExpected} to ${targetFinalId}).`
+            `Collected ${addedCount} question(s) for "${resolvedTopic}" (${reseqNew.questions[0].Question_ID}–${reseqNew.endId}). Total: ${combCount} / ${targetSetSize}. File generation is LOCKED until all ${targetSetSize} assigned questions are uploaded — please upload ${remaining} more question(s) (continuing from ${nextExpected} to ${targetFinalId}).`
           );
-        } else if (lockSetSize && combCount >= targetSetSize) {
-          // Automatically finalize the exact targetSetSize set, archive matching .xlsx & .zip, and advance sequence!
+        } else if (enforceFixedCount && combCount >= targetSetSize) {
+          // Exact fixed targetSetSize reached: slice strictly to targetSetSize, generate matching .xlsx & .zip, and advance sequence!
           const uniqueIds: string[] = [];
           for (const q of combinedQuestions) {
             if (!uniqueIds.includes(q.Question_ID)) {
@@ -886,9 +1173,9 @@ export default function App() {
             }
           }
           const lockedSetIds = new Set(uniqueIds.slice(0, targetSetSize));
-          const lockedQuestions = combinedQuestions.filter((q) =>
-            lockedSetIds.has(q.Question_ID)
-          );
+          const lockedQuestions = combinedQuestions
+            .filter((q) => lockedSetIds.has(q.Question_ID))
+            .map((q) => ({ ...q, Topic: resolvedTopic }));
           const lockedSvgs: Record<string, string> = {};
           for (const [k, xml] of Object.entries(combinedSvgs)) {
             if (
@@ -904,11 +1191,10 @@ export default function App() {
           setSvgs(lockedSvgs);
           setStudioAccumulating(false);
 
-          const lockedEndId =
-            uniqueIds[targetSetSize - 1] || combEnd;
+          const lockedEndId = uniqueIds[targetSetSize - 1] || combEnd;
           const nextSetStart = getNextSequentialId(lockedEndId);
 
-          await handleSaveToArchiveAndAdvance(
+          const saveResult = await handleSaveToArchiveAndAdvance(
             lockedQuestions,
             lockedSvgs,
             resolvedTopic,
@@ -916,9 +1202,13 @@ export default function App() {
             true
           );
 
-          setAccumulationNotice(
-            `Completed & archived ${targetSetSize}-question set (${combStart}–${lockedEndId}) as matching .xlsx and .zip! Next set sequence is now ready at ${nextSetStart}.`
-          );
+          if (saveResult?.ok && !saveResult.completedAssignment) {
+            setAccumulationNotice(
+              `Completed & archived fixed ${targetSetSize}-question set for "${resolvedTopic}" (${combStart}–${lockedEndId}) as matching .xlsx and .zip! Next set sequence is now ready at ${
+                saveResult.nextStartId || nextSetStart
+              }.`
+            );
+          }
         } else {
           setStudioAccumulating(false);
           setAccumulationNotice(null);
@@ -939,7 +1229,7 @@ export default function App() {
     setTelegramError(null);
     setTelegramNotice(null);
     try {
-      const res = await fetch("/api/telegram/sync", { method: "POST" });
+      const res = await authFetch("/api/telegram/sync", { method: "POST" });
       const data = await res.json();
       if (!res.ok || data.error) {
         throw new Error(data.error || "Telegram sync failed");
@@ -960,11 +1250,12 @@ export default function App() {
   };
 
   const handleRegisterTelegramWebhook = async () => {
+    if (!isAdmin) return;
     setIsRegisteringWebhook(true);
     setTelegramError(null);
     setTelegramNotice(null);
     try {
-      const res = await fetch("/api/telegram/setup-webhook", {
+      const res = await authFetch("/api/telegram/setup-webhook", {
         method: "POST",
       });
       const data = await res.json();
@@ -990,7 +1281,7 @@ export default function App() {
   ) => {
     setTelegramError(null);
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/telegram/inbox/${encodeURIComponent(item.id)}`
       );
       const data = await res.json();
@@ -1073,8 +1364,9 @@ export default function App() {
   };
 
   const handleDeleteTelegramItem = async (id: string) => {
+    if (!isAdmin) return;
     try {
-      await fetch(`/api/telegram/inbox/${encodeURIComponent(id)}`, {
+      await authFetch(`/api/telegram/inbox/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
       await fetchProviderAndInbox();
@@ -1084,7 +1376,7 @@ export default function App() {
   };
 
   const handleSendBundleToTelegram = async () => {
-    if (!lastTelegramChatId.trim()) {
+    if (isAdmin && !lastTelegramChatId.trim()) {
       setTelegramError(
         "Enter or select a Telegram Chat ID (or sync a message from your bot first)."
       );
@@ -1104,7 +1396,7 @@ export default function App() {
       const matchingZipName = filename.replace(/\.xlsx$/i, ".zip");
       const zipBase64 = await buildImagesZipBase64(svgs, diagramFormat);
 
-      const res = await fetch("/api/telegram/send-bundle", {
+      const res = await authFetch("/api/telegram/send-bundle", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1121,7 +1413,7 @@ export default function App() {
         throw new Error(data.error || "Failed to send bundle to Telegram");
       }
       setTelegramNotice(
-        `Sent ${filename} and matching ${matchingZipName} directly to Telegram chat ${lastTelegramChatId}.`
+        `Sent ${filename} and matching ${matchingZipName} directly to Telegram.`
       );
     } catch (err: unknown) {
       setTelegramError(
@@ -1133,9 +1425,10 @@ export default function App() {
   };
 
   const handleSetTeamAccessMode = async (restrictEnabled: boolean) => {
+    if (!isAdmin) return;
     setTelegramError(null);
     try {
-      const res = await fetch("/api/telegram/team-access", {
+      const res = await authFetch("/api/telegram/team-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "set-mode", restrictEnabled }),
@@ -1152,10 +1445,10 @@ export default function App() {
   };
 
   const handleAddTeamMember = async () => {
-    if (!newMemberChatId.trim()) return;
+    if (!isAdmin || !newMemberChatId.trim()) return;
     setTelegramError(null);
     try {
-      const res = await fetch("/api/telegram/team-access", {
+      const res = await authFetch("/api/telegram/team-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1184,8 +1477,9 @@ export default function App() {
   };
 
   const handleRemoveTeamMember = async (chatId: string) => {
+    if (!isAdmin) return;
     try {
-      const res = await fetch("/api/telegram/team-access", {
+      const res = await authFetch("/api/telegram/team-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "remove", chatId }),
@@ -1208,7 +1502,7 @@ export default function App() {
       const cleanName = newSvgFilename.trim().endsWith(".svg")
         ? newSvgFilename.trim()
         : `${newSvgFilename.trim().replace(/\.png$/i, "")}.svg`;
-      const res = await fetch("/api/generate-svg", {
+      const res = await authFetch("/api/generate-svg", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1298,6 +1592,7 @@ export default function App() {
   };
 
   const handleDeleteQuestion = (qid: string) => {
+    if (!isAdmin) return;
     const remaining = questions.filter((q) => q.Question_ID !== qid);
     const reseq = resequenceDataset(remaining, svgs, startId);
     setQuestions(reseq.questions);
@@ -1308,19 +1603,29 @@ export default function App() {
   };
 
   const handleDownloadBoth = async () => {
-    await handleSaveToArchiveAndAdvance(
+    if (isBlockedByFixedCount) {
+      setExtractError(
+        `Cannot generate Excel & ZIP yet: only ${uniqueCount} of ${targetSetSize} assigned questions collected for "${topic}". Please upload ${remainingQuestionsNeeded} more question(s) first.`
+      );
+      return;
+    }
+    const result = await handleSaveToArchiveAndAdvance(
       questions,
       svgs,
       topic,
       difficultyMode,
       true
     );
+    if (!result?.ok) return;
     setStudioAccumulating(false);
-    setAccumulationNotice(
-      `Archived & downloaded matching pair: ${dynamicXlsxFilename} + ${dynamicZipFilename}. Continuous Question_ID sequence advanced to ${getNextSequentialId(
-        actualEndId
-      )}.`
-    );
+    if (!result.completedAssignment) {
+      const xlsxName = result.archive?.xlsxFilename || dynamicXlsxFilename;
+      const zipName = result.archive?.zipFilename || dynamicZipFilename;
+      const nextId = result.nextStartId || getNextSequentialId(actualEndId);
+      setAccumulationNotice(
+        `Archived & downloaded matching pair: ${xlsxName} + ${zipName}. Continuous Question_ID sequence advanced to ${nextId}.`
+      );
+    }
   };
 
   const tsvWithHeader = useMemo(
@@ -1385,22 +1690,67 @@ export default function App() {
     return list;
   }, [questions]);
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#f8f9fa] flex items-center justify-center text-xs text-slate-500">
+        Loading JEE Main Physics Portal...
+      </div>
+    );
+  }
+
+  if (!currentUser || !authToken) {
+    return (
+      <AuthGate
+        needsAdminSetup={needsAdminSetup}
+        envAdminPasscodeConfigured={envAdminPasscodeConfigured}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  const pendingIssueCount = issueRequests.filter(
+    (r) => r.status === "pending"
+  ).length;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract (1 Wordmark, 5 Nav Links, 1 Primary CTA) */}
-      <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-white border-b border-slate-200 sticky top-0 z-30">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            setActiveTab("grid");
-          }}
-          className="text-base font-bold tracking-tight text-slate-900 font-display whitespace-nowrap shrink-0"
-        >
-          JEE Physics Ingestion Studio
-        </a>
+      {/* Top Bar with Role-Based Navigation & User Session */}
+      <header className="flex items-center justify-between gap-6 px-6 py-3.5 bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="flex items-center gap-3 shrink-0">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab(isAdmin ? "team-admin" : "grid");
+            }}
+            className="text-base font-bold tracking-tight text-slate-900 font-display whitespace-nowrap shrink-0"
+          >
+            JEE Physics Ingestion Portal
+          </a>
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-slate-100 text-slate-700">
+            <Shield className="w-3 h-3" />
+            {isAdmin ? "Admin" : `Contributor · @${currentUser.username}`}
+          </span>
+        </div>
 
-        <nav className="flex items-center gap-6 text-sm font-medium text-slate-600">
+        <nav className="flex items-center gap-5 text-sm font-medium text-slate-600 overflow-x-auto">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("team-admin");
+                void fetchAuthProfileAndAdmin();
+              }}
+              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === "team-admin"
+                  ? "border-slate-900 text-slate-900 font-semibold"
+                  : "border-transparent hover:text-slate-900"
+              }`}
+            >
+              Team &amp; Chapters
+              {pendingIssueCount > 0 ? ` (${pendingIssueCount}!)` : ""}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab("grid")}
@@ -1410,22 +1760,7 @@ export default function App() {
                 : "border-transparent hover:text-slate-900"
             }`}
           >
-            Ingestion &amp; Grid
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab("telegram");
-              fetchProviderAndInbox();
-            }}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === "telegram"
-                ? "border-slate-900 text-slate-900 font-semibold"
-                : "border-transparent hover:text-slate-900"
-            }`}
-          >
-            Telegram Upload
-            {telegramItems.length > 0 ? ` (${telegramItems.length})` : ""}
+            {isContributor ? "My Assigned Workspace" : "Ingestion & Grid"}
           </button>
           <button
             type="button"
@@ -1438,56 +1773,126 @@ export default function App() {
           >
             SVG Studio
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("export-colab")}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === "export-colab"
-                ? "border-slate-900 text-slate-900 font-semibold"
-                : "border-transparent hover:text-slate-900"
-            }`}
-          >
-            Audit &amp; Colab
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("master-prompt")}
-            className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === "master-prompt"
-                ? "border-slate-900 text-slate-900 font-semibold"
-                : "border-transparent hover:text-slate-900"
-            }`}
-          >
-            Master Prompt
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab("export-colab")}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === "export-colab"
+                    ? "border-slate-900 text-slate-900 font-semibold"
+                    : "border-transparent hover:text-slate-900"
+                }`}
+              >
+                Audit &amp; Colab
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("master-prompt")}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === "master-prompt"
+                    ? "border-slate-900 text-slate-900 font-semibold"
+                    : "border-transparent hover:text-slate-900"
+                }`}
+              >
+                Master Prompt
+              </button>
+            </>
+          )}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          {activeTab !== "team-admin" && (
+            <button
+              type="button"
+              onClick={handleDownloadBoth}
+              disabled={
+                isZipping ||
+                isSavingArchive ||
+                questions.length === 0 ||
+                isBlockedByFixedCount
+              }
+              title={
+                isBlockedByFixedCount
+                  ? `Upload ${remainingQuestionsNeeded} more question(s) to reach the fixed ${targetSetSize}-question target before generating files`
+                  : "Generate, archive, and download matching .xlsx and .zip"
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {isZipping || isSavingArchive
+                  ? "Packaging..."
+                  : isBlockedByFixedCount
+                  ? `Upload ${remainingQuestionsNeeded} More Qs (${uniqueCount}/${targetSetSize})`
+                  : isContributor
+                  ? "Finish Chapter & Download (.xlsx + .zip)"
+                  : `Archive & Download (.xlsx + .zip)`}
+              </span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={handleDownloadBoth}
-            disabled={isZipping || isSavingArchive || questions.length === 0}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Sign out"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>
-              {isZipping || isSavingArchive
-                ? "Archiving & Packaging..."
-                : `Archive & Download ${dynamicBaseName} (.xlsx + .zip)`}
-            </span>
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
           </button>
         </div>
       </header>
 
       {/* Main Workspace Container */}
       <div className="max-w-[1440px] w-full mx-auto px-6 py-6 flex-1 flex flex-col gap-6">
+        {/* ADMIN TEAM, CHAPTER ASSIGNMENT & ISSUE REQUESTS TAB */}
+        {isAdmin && activeTab === "team-admin" && (
+          <AdminTeamPanel
+            users={adminUsers}
+            assignments={adminAssignments}
+            issueRequests={issueRequests}
+            defaultTargetSetSize={targetSetSize}
+            authFetch={authFetch}
+            onRefreshAdminData={async () => {
+              await Promise.all([
+                fetchAuthProfileAndAdmin(),
+                fetchProviderAndInbox(),
+              ]);
+            }}
+          />
+        )}
+
+        {/* CONTRIBUTOR ASSIGNED CHAPTERS, CREATE CHAPTER & CHAPTER ISSUE REQUESTS */}
+        {isContributor && (
+          <ContributorPanel
+            user={currentUser}
+            activeAssignments={activeAssignments}
+            completedAssignments={completedAssignments}
+            issueRequests={issueRequests}
+            selectedAssignmentId={selectedAssignmentId}
+            defaultTargetSetSize={targetSetSize}
+            onSelectAssignment={handleSelectContributorAssignment}
+            authFetch={authFetch}
+            onRefreshMe={async () => {
+              await Promise.all([
+                fetchAuthProfileAndAdmin(),
+                fetchProviderAndInbox(),
+              ]);
+            }}
+          />
+        )}
+
         {/* SECTION 1: TARGET SET CONFIGURATION & DYNAMIC ID SEQUENCING */}
+        {activeTab !== "team-admin" && (
         <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-5">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
             <div>
               <h1 className="text-xl font-bold text-slate-900 font-display tracking-tight">
-                Universal JEE Main Physics PDF/Image → 21-Column Excel &amp;
-                Matching Diagram ZIP Pipeline
+                {isContributor
+                  ? `Assigned Chapter Workspace · ${
+                      activeAssignments.length > 0 ? topic : "Awaiting Assignment"
+                    }`
+                  : "Universal JEE Main Physics PDF/Image → 21-Column Excel & Matching Diagram ZIP Pipeline"}
               </h1>
               {/* Zero-Pill Static Metadata with typographic separators */}
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1 tabular-nums">
@@ -1497,11 +1902,11 @@ export default function App() {
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  IDs: {actualStartId}–{actualEndId} ({uniqueCount} /{" "}
+                  Unique IDs: {actualStartId}–{actualEndId} ({uniqueCount} /{" "}
                   {targetSetSize} Target)
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>Next Auto-Sequence: {nextGlobalStartId}</span>
+                <span>Next Global Sequence: {nextGlobalStartId}</span>
                 <span aria-hidden="true">·</span>
                 <span>
                   {Object.keys(svgs).length} Diagrams (.{diagramFormat})
@@ -1524,72 +1929,120 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (isBlockedByFixedCount) return;
                   downloadExcelWorkbook(
                     questions,
                     topic,
                     difficultyMode,
                     diagramFormat,
                     startId
-                  )
+                  );
+                }}
+                disabled={questions.length === 0 || isBlockedByFixedCount}
+                title={
+                  isBlockedByFixedCount
+                    ? `Locked until all ${targetSetSize} assigned questions are uploaded (${remainingQuestionsNeeded} more needed)`
+                    : `Download ${dynamicXlsxFilename}`
                 }
-                disabled={questions.length === 0}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Download {dynamicXlsxFilename}</span>
+                <span>
+                  {isBlockedByFixedCount
+                    ? `Excel Locked (${uniqueCount}/${targetSetSize} Qs)`
+                    : `Download ${dynamicXlsxFilename}`}
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  downloadImagesZip(svgs, diagramFormat, dynamicZipFilename)
+                onClick={() => {
+                  if (isBlockedByFixedCount) return;
+                  void downloadImagesZip(
+                    svgs,
+                    diagramFormat,
+                    dynamicZipFilename
+                  );
+                }}
+                disabled={questions.length === 0 || isBlockedByFixedCount}
+                title={
+                  isBlockedByFixedCount
+                    ? `Locked until all ${targetSetSize} assigned questions are uploaded (${remainingQuestionsNeeded} more needed)`
+                    : `Download ${dynamicZipFilename}`
                 }
-                disabled={questions.length === 0}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <FolderArchive className="w-3.5 h-3.5" />
                 <span>
-                  Download {dynamicZipFilename} (.{diagramFormat})
+                  {isBlockedByFixedCount
+                    ? `ZIP Locked (${uniqueCount}/${targetSetSize} Qs)`
+                    : `Download ${dynamicZipFilename} (.${diagramFormat})`}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => triggerCopy("top-colab", colabScript)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedId === "top-colab" ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {copiedId === "top-colab"
-                    ? "Copied Colab Cell"
-                    : "Copy Colab Script"}
-                </span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => triggerCopy("top-colab", colabScript)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {copiedId === "top-colab" ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {copiedId === "top-colab"
+                      ? "Copied Colab Cell"
+                      : "Copy Colab Script"}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* 5-Column Target Set Configuration Bar */}
+          {/* 5-Column Target Set Configuration Bar (Locked to Assigned Topics for Contributors) */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-medium text-slate-600">
-                1. Target Topic (20 JEE Main Topics · Auto-Detected)
+                1. {isContributor ? "Assigned Chapter (Locked)" : "Target Topic (20 JEE Main Topics)"}
               </label>
-              <select
-                value={topic}
-                onChange={(e) =>
-                  handleTopicChange(e.target.value as ApprovedTopic)
-                }
-                className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-              >
-                {APPROVED_TOPICS.map((t, idx) => (
-                  <option key={t} value={t}>
-                    {idx + 1}. {t}
-                  </option>
-                ))}
-              </select>
+              {isContributor ? (
+                <select
+                  value={selectedAssignmentId}
+                  onChange={(e) => {
+                    const found = activeAssignments.find(
+                      (a) => a.id === e.target.value
+                    );
+                    if (found) handleSelectContributorAssignment(found);
+                  }}
+                  disabled={activeAssignments.length === 0}
+                  className="px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-50"
+                >
+                  {activeAssignments.length === 0 ? (
+                    <option value="">No active chapters assigned</option>
+                  ) : (
+                    activeAssignments.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.topic} ({a.difficultyMode} · {a.targetSetSize} Qs)
+                      </option>
+                    ))
+                  )}
+                </select>
+              ) : (
+                <select
+                  value={topic}
+                  onChange={(e) =>
+                    handleTopicChange(e.target.value as ApprovedTopic)
+                  }
+                  className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
+                >
+                  {APPROVED_TOPICS.map((t, idx) => (
+                    <option key={t} value={t}>
+                      {idx + 1}. {t}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -1608,8 +2061,11 @@ export default function App() {
                   <button
                     key={mode}
                     type="button"
+                    disabled={isContributor}
                     onClick={() => handleDifficultyModeChange(mode)}
-                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      isContributor ? "cursor-not-allowed" : "cursor-pointer"
+                    } ${
                       difficultyMode === mode
                         ? "bg-white text-slate-900 shadow-xs"
                         : "text-slate-600 hover:text-slate-900"
@@ -1624,44 +2080,51 @@ export default function App() {
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-medium text-slate-600">
-                  3. Continuous Start Question_ID
+                  3. {isContributor ? "Unique Sequence ID (Auto)" : "Continuous Start Question_ID"}
                 </label>
-                <div className="flex items-center gap-1 text-[11px] font-mono">
-                  {(["Q001", "Q021", "Q041"] as const).map((presetId) => (
-                    <button
-                      key={presetId}
-                      type="button"
-                      onClick={() => handleApplyStartId(presetId)}
-                      className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
-                        startId === presetId
-                          ? "bg-slate-900 text-white"
-                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                      }`}
-                    >
-                      {presetId}
-                    </button>
-                  ))}
-                </div>
+                {isAdmin && (
+                  <div className="flex items-center gap-1 text-[11px] font-mono">
+                    {(["Q001", "Q021", "Q041"] as const).map((presetId) => (
+                      <button
+                        key={presetId}
+                        type="button"
+                        onClick={() => handleApplyStartId(presetId)}
+                        className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                          startId === presetId
+                            ? "bg-slate-900 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {presetId}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
-                  value={startId}
+                  value={isContributor ? nextGlobalStartId : startId}
+                  disabled={isContributor}
                   onChange={(e) => setStartId(e.target.value.toUpperCase())}
-                  onBlur={() => handleApplyStartId(startId)}
+                  onBlur={() => {
+                    if (isAdmin) handleApplyStartId(startId);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") handleApplyStartId(startId);
+                    if (e.key === "Enter" && isAdmin) handleApplyStartId(startId);
                   }}
                   placeholder="e.g. Q001 / Q021"
-                  className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                  className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-70"
                 />
-                <button
-                  type="button"
-                  onClick={() => handleApplyStartId(startId)}
-                  className="px-2.5 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Apply ID
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => handleApplyStartId(startId)}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Apply ID
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1702,152 +2165,175 @@ export default function App() {
                 </label>
                 <select
                   value={languageMode}
+                  disabled={isContributor}
                   onChange={(e) =>
                     setLanguageMode(e.target.value as LanguageMode)
                   }
-                  className="px-2.5 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                  className="px-2.5 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-70"
                 >
                   <option value="en">en ONLY</option>
                   <option value="en+hi">Bilingual en + hi</option>
                 </select>
               </div>
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-slate-600">
-                  Dataset Source
-                </label>
-                <select
-                  value={selectedPresetId}
-                  onChange={(e) => handleSelectPreset(e.target.value)}
-                  className="px-2.5 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
-                >
-                  <option value="blank-workspace">
-                    Blank (Upload Any PDF/Image)
-                  </option>
-                  {PRESET_BATCHES.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      Ref: {b.topic}
+              {isAdmin ? (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-slate-600">
+                    Dataset Source
+                  </label>
+                  <select
+                    value={selectedPresetId}
+                    onChange={(e) => handleSelectPreset(e.target.value)}
+                    className="px-2.5 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                  >
+                    <option value="blank-workspace">
+                      Blank (Upload Any PDF/Image)
                     </option>
-                  ))}
-                  {selectedPresetId === "custom" && (
-                    <option value="custom">Extracted Custom File</option>
-                  )}
-                </select>
-              </div>
+                    {PRESET_BATCHES.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        Ref: {b.topic}
+                      </option>
+                    ))}
+                    {selectedPresetId === "custom" && (
+                      <option value="custom">Extracted Custom File</option>
+                    )}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-slate-600">
+                    Permissions
+                  </label>
+                  <div className="px-2.5 py-2 text-[11px] font-mono bg-slate-100 border border-slate-200 rounded-lg text-slate-700 truncate">
+                    Add Only · No Delete
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
           {/* ADMIN SET-SIZE RULE & MULTI-UPLOAD ACCUMULATOR CONTROL BAR */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
-                {lockSetSize ? (
-                  <Lock className="w-3.5 h-3.5 text-slate-900" />
-                ) : (
-                  <Unlock className="w-3.5 h-3.5 text-slate-500" />
-                )}
-                <span>Admin Rule · Target Questions per Set:</span>
-              </div>
+          {isAdmin ? (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                  {lockSetSize ? (
+                    <Lock className="w-3.5 h-3.5 text-slate-900" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span>Admin Rule · Target Questions per Set:</span>
+                </div>
 
-              <div className="flex items-center gap-1">
-                {([15, 20, 25, 30, 50] as const).map((sz) => (
-                  <button
-                    key={sz}
-                    type="button"
-                    onClick={() =>
-                      handleUpdateAdminRules({ targetSetSize: sz })
-                    }
-                    className={`px-2.5 py-1 text-xs font-mono font-semibold rounded-md transition-colors cursor-pointer ${
-                      targetSetSize === sz
-                        ? "bg-slate-900 text-white"
-                        : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    {sz} Qs
-                  </button>
-                ))}
-                <input
-                  type="number"
-                  min={1}
-                  max={200}
-                  value={customSetSizeInput}
-                  onChange={(e) => setCustomSetSizeInput(e.target.value)}
-                  onBlur={() => {
-                    const n = parseInt(customSetSizeInput, 10);
-                    if (!isNaN(n) && n >= 1 && n <= 200) {
-                      void handleUpdateAdminRules({ targetSetSize: n });
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                <div className="flex items-center gap-1">
+                  {([15, 20, 25, 30, 50] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() =>
+                        handleUpdateAdminRules({ targetSetSize: sz })
+                      }
+                      className={`px-2.5 py-1 text-xs font-mono font-semibold rounded-md transition-colors cursor-pointer ${
+                        targetSetSize === sz
+                          ? "bg-slate-900 text-white"
+                          : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {sz} Qs
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={customSetSizeInput}
+                    onChange={(e) => setCustomSetSizeInput(e.target.value)}
+                    onBlur={() => {
                       const n = parseInt(customSetSizeInput, 10);
                       if (!isNaN(n) && n >= 1 && n <= 200) {
                         void handleUpdateAdminRules({ targetSetSize: n });
                       }
-                    }
-                  }}
-                  className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded-md text-slate-900 text-center"
-                  title="Custom questions per set"
-                />
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        const n = parseInt(customSetSizeInput, 10);
+                        if (!isNaN(n) && n >= 1 && n <= 200) {
+                          void handleUpdateAdminRules({ targetSetSize: n });
+                        }
+                      }
+                    }}
+                    className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded-md text-slate-900 text-center"
+                    title="Custom questions per set"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleUpdateAdminRules({ lockSetSize: !lockSetSize })
+                  }
+                  className={`px-3 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                    lockSetSize
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  {lockSetSize
+                    ? `Locked: Must Collect ${targetSetSize} Qs Before Generating Set`
+                    : "Unlocked: Generate Set After Every Upload"}
+                </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() =>
-                  handleUpdateAdminRules({ lockSetSize: !lockSetSize })
-                }
-                className={`px-3 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                  lockSetSize
-                    ? "bg-slate-900 text-white border-slate-900"
-                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
-                }`}
-              >
-                {lockSetSize
-                  ? `Locked: Must Collect ${targetSetSize} Qs Before Generating Set`
-                  : "Unlocked: Generate Set After Every Upload"}
-              </button>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 font-mono">
+                <span>
+                  Active Set: {uniqueCount} / {targetSetSize} Qs
+                  {uniqueCount < targetSetSize && lockSetSize
+                    ? ` (${targetSetSize - uniqueCount} more needed)`
+                    : ""}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Next Set Auto-Starts At:{" "}
+                  <strong className="text-slate-900">{nextGlobalStartId}</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Archived Sets: {generatedArchives.length}</span>
+              </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 font-mono">
-              <span>
-                Active Set: {uniqueCount} / {targetSetSize} Qs
-                {uniqueCount < targetSetSize && lockSetSize
-                  ? ` (${targetSetSize - uniqueCount} more needed)`
-                  : ""}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Next Set Auto-Starts At:{" "}
-                <strong className="text-slate-900">{nextGlobalStartId}</strong>
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>Archived Sets: {generatedArchives.length}</span>
+          ) : (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700 font-mono">
+              <div className="flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 text-slate-900" />
+                <span>
+                  Assigned Set Target: <strong>{targetSetSize} Questions</strong>{" "}
+                  ({uniqueCount} / {targetSetSize} collected)
+                </span>
+              </div>
+              <div>
+                Next Global Unique ID:{" "}
+                <strong className="text-slate-900">{nextGlobalStartId}</strong> ·
+                Your Generated Sets: <strong>{generatedArchives.length}</strong>
+              </div>
             </div>
-          </div>
+          )}
 
           {accumulationNotice && (
-            <div className="border border-slate-300 bg-slate-900 text-white rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="border border-amber-300 bg-slate-900 text-white rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex flex-col gap-0.5">
                 <span className="font-semibold">
-                  Multi-Upload Set Accumulator &amp; Continuous Sequence Status
+                  {studioAccumulating
+                    ? `Fixed ${targetSetSize}-Question Lock Active · Upload More Questions to Generate Files`
+                    : "Set Progress & Continuous Unique Sequence Status"}
                 </span>
                 <span className="text-slate-200">{accumulationNotice}</span>
               </div>
-              {studioAccumulating && uniqueCount > 0 && (
+              {studioAccumulating && uniqueCount > 0 && remainingQuestionsNeeded > 0 && (
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="px-3 py-1.5 text-xs font-semibold bg-white text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer"
                   >
-                    Upload Next Image/PDF (+
-                    {Math.max(0, targetSetSize - uniqueCount)} Qs Needed)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadBoth}
-                    className="px-3 py-1.5 text-xs font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded-md hover:bg-slate-700 cursor-pointer"
-                  >
-                    Force-Generate {uniqueCount}-Question Set Now
+                    Upload Next Image/PDF (+{remainingQuestionsNeeded} More Qs Needed)
                   </button>
                 </div>
               )}
@@ -1873,6 +2359,7 @@ export default function App() {
             </div>
           )}
         </section>
+        )}
 
         {/* TAB 1: UNIVERSAL PDF/IMAGE INGESTION & 21-COLUMN WORK ORDER GRID */}
         {activeTab === "grid" && (
@@ -1889,8 +2376,8 @@ export default function App() {
                   </h2>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5">
                     <span>
-                      {lockSetSize
-                        ? `Locked Set Rule Active: Partial uploads (e.g. 7 Qs + 5 Qs = 12 Qs) automatically accumulate until ${targetSetSize} questions are reached`
+                      {enforceFixedCount
+                        ? `Strict Chapter: "${topic}" · Fixed ${targetSetSize}-Question Rule Active (partial PDFs like 10 Qs will hold and ask for more questions before generating Excel + ZIP)`
                         : "Provider fallback: Gemini → OpenAI GPT-4o"}
                     </span>
                     {lastUsedProvider && (
@@ -1940,7 +2427,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    disabled={isContributor && activeAssignments.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <FileUp className="w-3.5 h-3.5" />
                     <span>
@@ -1959,12 +2447,15 @@ export default function App() {
                     onClick={() =>
                       runExtraction({
                         appendMode:
-                          lockSetSize &&
+                          enforceFixedCount &&
                           studioAccumulating &&
                           uniqueCount < targetSetSize,
                       })
                     }
-                    disabled={isExtracting}
+                    disabled={
+                      isExtracting ||
+                      (isContributor && activeAssignments.length === 0)
+                    }
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <RefreshCw
@@ -1979,7 +2470,9 @@ export default function App() {
                         ? `Append Next Questions (${getNextSequentialId(
                             actualEndId
                           )}+ · ${uniqueCount}/${targetSetSize})`
-                        : `Start / Convert ${targetSetSize}-Q Set (${startId}+)`}
+                        : `Start / Convert ${targetSetSize}-Q Set (${
+                            isContributor ? nextGlobalStartId : startId
+                          }+)`}
                     </span>
                   </button>
                   {uniqueCount > 0 && uniqueCount < targetSetSize && !studioAccumulating && (
@@ -2019,14 +2512,16 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 font-mono text-[11px]"
                     >
                       <span>{f.name}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveUploadedFile(idx)}
-                        className="text-slate-400 hover:text-red-600 cursor-pointer"
-                        title="Remove file"
-                      >
-                        ×
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveUploadedFile(idx)}
+                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                          title="Remove file"
+                        >
+                          ×
+                        </button>
+                      )}
                       {idx < uploadedFiles.length - 1 && (
                         <span aria-hidden="true" className="text-slate-300">
                           ·
@@ -2040,9 +2535,14 @@ export default function App() {
               <textarea
                 rows={2}
                 value={rawPasteInput}
+                disabled={isContributor && activeAssignments.length === 0}
                 onChange={(e) => setRawPasteInput(e.target.value)}
-                placeholder="Or paste raw Physics MCQ text / OCR from any textbook or test paper here to auto-convert into 21-column rows + standalone SVGs..."
-                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-slate-900"
+                placeholder={
+                  isContributor && activeAssignments.length === 0
+                    ? "All assigned chapters completed & removed. Wait for Admin assignment or request a chapter fix above."
+                    : "Or paste raw Physics MCQ text / OCR from your assigned chapter here to auto-convert into 21-column rows + standalone SVGs..."
+                }
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-slate-900 disabled:opacity-50"
               />
 
               {extractError && (
@@ -2050,92 +2550,41 @@ export default function App() {
                   {extractError}
                 </p>
               )}
+              {shareFeedback && (
+                <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 font-medium">
+                  {shareFeedback}
+                </p>
+              )}
             </section>
 
-            {/* GENERATED SETS ARCHIVE (BOTH .XLSX AND .ZIP SHARE IDENTICAL BASE FILENAMES) */}
-            {(generatedArchives.length > 0 ||
-              telegramAccumulators.length > 0) && (
+            {/* GENERATED SETS ARCHIVE (ALL USERS CAN DOWNLOAD EACH AND EVERY FILE; ONLY ADMIN CAN DELETE) */}
+            {generatedArchives.length > 0 && (
               <section className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
                 <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900 font-display">
-                      Generated Sets Archive ({generatedArchives.length} Saved
-                      Pairs · Identical .xlsx &amp; .zip Base Names)
+                      All Generated Files Archive ({generatedArchives.length}{" "}
+                      Saved Pairs)
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Every completed set is archived with matching filenames (
-                      <code className="font-mono">
-                        &lt;Topic&gt;_&lt;Difficulty&gt;_&lt;StartID&gt;-&lt;EndID&gt;.xlsx
-                      </code>{" "}
-                      and{" "}
-                      <code className="font-mono">
-                        &lt;Topic&gt;_&lt;Difficulty&gt;_&lt;StartID&gt;-&lt;EndID&gt;.zip
-                      </code>
-                      ) and continuous non-repeating{" "}
-                      <code className="font-mono">Question_ID</code> sequences.
+                      Every completed set has globally unique{" "}
+                      <code className="font-mono">Question_ID</code>s and
+                      matching <code className="font-mono">.xlsx</code> +{" "}
+                      <code className="font-mono">.zip</code> filenames.
+                      {isContributor
+                        ? " You can download each and every file below (deleting sets is disabled for Contributors)."
+                        : " All team-generated sets appear here automatically."}
                     </p>
                   </div>
                   <span className="text-xs font-mono text-slate-600">
-                    Next Sequence Pointer:{" "}
+                    Next Global Sequence:{" "}
                     <strong className="text-slate-900">
                       {nextGlobalStartId}
                     </strong>
                   </span>
                 </div>
 
-                {telegramAccumulators.length > 0 && (
-                  <div className="px-5 py-3 bg-amber-50/80 border-b border-amber-200 flex flex-col gap-2">
-                    <div className="text-xs font-semibold text-amber-900">
-                      Active Telegram Multi-Upload Set Accumulators (Waiting for
-                      Remaining Questions to Reach {targetSetSize}-Question Lock)
-                    </div>
-                    {telegramAccumulators.map((acc) => (
-                      <div
-                        key={acc.chatId}
-                        className="flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 bg-white border border-amber-200 rounded-lg px-3 py-2"
-                      >
-                        <div className="font-mono">
-                          <strong>Chat {acc.chatId}</strong> · {acc.topic} (
-                          {acc.difficultyMode}) ·{" "}
-                          <strong>
-                            {acc.collectedCount} / {acc.targetSetSize} Qs
-                          </strong>{" "}
-                          ({acc.setStartId}–{acc.lastCollectedId}) · Waiting for{" "}
-                          <strong>{acc.remainingNeeded} more</strong>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateAdminRules({
-                                action: "flush-accumulator",
-                                chatId: acc.chatId,
-                              })
-                            }
-                            className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded cursor-pointer"
-                          >
-                            Force-Generate {acc.collectedCount}-Q Set Now
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateAdminRules({
-                                action: "clear-accumulator",
-                                chatId: acc.chatId,
-                              })
-                            }
-                            className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                          >
-                            Clear Buffer
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {generatedArchives.length > 0 && (
-                  <div className="overflow-x-auto">
+                <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
                         <tr className="bg-slate-900 text-white font-mono text-[11px]">
@@ -2144,11 +2593,13 @@ export default function App() {
                           </th>
                           <th className="py-2.5 px-4">Topic · Difficulty</th>
                           <th className="py-2.5 px-4">
-                            Question_ID Sequence
+                            Unique Question_IDs
                           </th>
-                          <th className="py-2.5 px-4">Source · Created</th>
+                          <th className="py-2.5 px-4">
+                            Created By
+                          </th>
                           <th className="py-2.5 px-4 text-right">
-                            Download / Inspect
+                            Download
                           </th>
                         </tr>
                       </thead>
@@ -2170,11 +2621,21 @@ export default function App() {
                               {arch.startId}–{arch.endId} (
                               {arch.uniqueQuestionCount} Qs)
                             </td>
-                            <td className="py-2.5 px-4 text-slate-500 text-[11px]">
-                              {arch.source === "telegram"
-                                ? `Telegram (${arch.senderName || arch.chatId})`
-                                : "Web Studio"}{" "}
-                              · {new Date(arch.createdAt).toLocaleTimeString()}
+                            <td className="py-2.5 px-4 text-slate-600 text-[11px]">
+                              <div className="font-semibold text-slate-800">
+                                {arch.createdByName
+                                  ? `${arch.createdByName}${
+                                      arch.createdByUsername
+                                        ? ` (@${arch.createdByUsername})`
+                                        : ""
+                                    }`
+                                  : arch.senderName || "Portal User"}
+                              </div>
+                              <div className="text-slate-500">
+                                Web Portal ·{" "}
+                                {new Date(arch.createdAt).toLocaleTimeString()}
+                                {arch.sharedWithAdmin ? " · Shared w/ Admin" : ""}
+                              </div>
                             </td>
                             <td className="py-2.5 px-4 text-right whitespace-nowrap">
                               <div className="inline-flex items-center gap-1.5">
@@ -2205,6 +2666,19 @@ export default function App() {
                                 >
                                   .zip
                                 </button>
+                                {isContributor && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleShareArchiveWithAdmin(arch.id)
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded cursor-pointer"
+                                    title="Share & forward to Admin"
+                                  >
+                                    <Share2 className="w-3 h-3" />
+                                    <span>Share to Admin</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2214,14 +2688,16 @@ export default function App() {
                                 >
                                   Open
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteArchive(arch.id)}
-                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                                  title="Delete archived set"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteArchive(arch.id)}
+                                    className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                    title="Delete archived set (Admin only)"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -2229,7 +2705,6 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
-                )}
               </section>
             )}
 
@@ -2295,18 +2770,21 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={isContributor && activeAssignments.length === 0}
                         onClick={() => fileInputRef.current?.click()}
-                        className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+                        className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                       >
                         Select PDF / Image
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab("telegram")}
-                        className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
-                      >
-                        Open Telegram Inbox
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("telegram")}
+                          className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
+                        >
+                          Open Telegram Inbox
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -2419,16 +2897,18 @@ export default function App() {
                           "Verified 21-column row & linked SVG assets"}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleDeleteQuestion(activeQuestion.Question_ID)
-                      }
-                      className="p-1.5 text-slate-400 hover:text-red-600 rounded-md transition-colors cursor-pointer"
-                      title="Delete question row"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDeleteQuestion(activeQuestion.Question_ID)
+                        }
+                        className="p-1.5 text-slate-400 hover:text-red-600 rounded-md transition-colors cursor-pointer"
+                        title="Delete question row (Admin only)"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex flex-col gap-1">
@@ -2653,8 +3133,8 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: TELEGRAM BOT EASY UPLOAD INBOX & BUNDLE DELIVERY */}
-        {activeTab === "telegram" && (
+        {/* TAB 2: TELEGRAM BOT EASY UPLOAD INBOX & BUNDLE DELIVERY (ADMIN ONLY) */}
+        {isAdmin && activeTab === "telegram" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left 8 Cols: Incoming Telegram Files & One-Click Load/Extract */}
             <section className="lg:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
@@ -3075,16 +3555,26 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    downloadImagesZip(svgs, diagramFormat, dynamicZipFilename)
+                  onClick={() => {
+                    if (isBlockedByFixedCount) return;
+                    void downloadImagesZip(
+                      svgs,
+                      diagramFormat,
+                      dynamicZipFilename
+                    );
+                  }}
+                  disabled={
+                    Object.keys(svgs).length === 0 || isBlockedByFixedCount
                   }
-                  disabled={Object.keys(svgs).length === 0}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg transition-colors cursor-pointer"
                 >
                   <FolderArchive className="w-3.5 h-3.5" />
                   <span>
-                    Download {dynamicZipFilename} ({Object.keys(svgs).length} .
-                    {diagramFormat})
+                    {isBlockedByFixedCount
+                      ? `ZIP Locked (${uniqueCount}/${targetSetSize} Qs)`
+                      : `Download ${dynamicZipFilename} (${
+                          Object.keys(svgs).length
+                        } .${diagramFormat})`}
                   </span>
                 </button>
               </div>
@@ -3218,7 +3708,7 @@ export default function App() {
         )}
 
         {/* TAB 4: SECTION 8 REQUIRED OUTPUT FORMAT (AUDIT TABLE + COLAB CELL + TSV) */}
-        {activeTab === "export-colab" && (
+        {isAdmin && activeTab === "export-colab" && (
           <div className="flex flex-col gap-6">
             <section className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
               <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
@@ -3389,7 +3879,7 @@ export default function App() {
         )}
 
         {/* TAB 5: REUSABLE MASTER PROMPT & TECHNICAL REVIEW */}
-        {activeTab === "master-prompt" && (
+        {isAdmin && activeTab === "master-prompt" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">

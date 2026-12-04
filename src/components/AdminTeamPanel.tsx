@@ -1,0 +1,709 @@
+import React, { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  UserPlus,
+  Users,
+} from "lucide-react";
+import {
+  APPROVED_TOPICS,
+  ApprovedTopic,
+  DifficultyMode,
+  LanguageMode,
+} from "../data/physicsPresets";
+import {
+  ChapterIssueRequest,
+  SafePortalUser,
+  TopicAssignment,
+} from "../types/portalAuth";
+
+interface AdminTeamPanelProps {
+  users: SafePortalUser[];
+  assignments: TopicAssignment[];
+  issueRequests: ChapterIssueRequest[];
+  defaultTargetSetSize: number;
+  authFetch: (url: string, init?: RequestInit) => Promise<Response>;
+  onRefreshAdminData: () => Promise<void>;
+}
+
+export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
+  users,
+  assignments,
+  issueRequests,
+  defaultTargetSetSize,
+  authFetch,
+  onRefreshAdminData,
+}) => {
+  const contributors = users.filter((u) => u.role === "contributor");
+
+  // Create contributor state
+  const [newUsername, setNewUsername] = useState("");
+  const [newDisplayName, setNewDisplayName] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [creatingUser, setCreatingUser] = useState(false);
+
+  // Assign chapter state
+  const [assignUserId, setAssignUserId] = useState(contributors[0]?.id || "");
+  const [assignTopic, setAssignTopic] = useState<ApprovedTopic>("Kinematics");
+  const [assignDiff, setAssignDiff] = useState<DifficultyMode>("Easy");
+  const [assignLang, setAssignLang] = useState<LanguageMode>("en");
+  const [assignSize, setAssignSize] = useState<string>(
+    String(defaultTargetSetSize)
+  );
+  const [assigning, setAssigning] = useState(false);
+
+  // Resolve issue request state
+  const [resolveNotes, setResolveNotes] = useState<Record<string, string>>({});
+  const [reassignTopics, setReassignTopics] = useState<
+    Record<string, ApprovedTopic>
+  >({});
+
+  // Notices
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotice(null);
+    setError(null);
+    setCreatingUser(true);
+    try {
+      const res = await authFetch("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: newUsername.trim(),
+          displayName: newDisplayName.trim() || newUsername.trim(),
+          password: newPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to create contributor.");
+      setNewUsername("");
+      setNewDisplayName("");
+      setNewPassword("");
+      setAssignUserId(data.user.id);
+      setNotice(
+        `Created contributor "${data.user.displayName}" (@${data.user.username}). Share their username and password so they can sign in on the portal.`
+      );
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to create user.");
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleDeleteUser = async (u: SafePortalUser) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${u.id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not remove user.");
+      setNotice(`Removed contributor @${u.username}.`);
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to remove user.");
+    }
+  };
+
+  const handleAssignTopic = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetUid = assignUserId || contributors[0]?.id;
+    if (!targetUid) {
+      setError("Create a contributor account first before assigning a chapter.");
+      return;
+    }
+    setNotice(null);
+    setError(null);
+    setAssigning(true);
+    try {
+      const res = await authFetch("/api/admin/assignments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId: targetUid,
+          topic: assignTopic,
+          difficultyMode: assignDiff,
+          languageMode: assignLang,
+          targetSetSize: Math.max(
+            1,
+            Math.min(200, parseInt(assignSize, 10) || defaultTargetSetSize)
+          ),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to assign chapter.");
+      setNotice(
+        `Assigned "${data.assignment.topic}" (${data.assignment.difficultyMode} · Fixed ${data.assignment.targetSetSize} Qs) to ${data.assignment.displayName}.`
+      );
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Assignment failed.");
+    } finally {
+      setAssigning(false);
+    }
+  };
+
+  const handleReopenAssignment = async (id: string) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/admin/assignments/${id}/reopen`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to reopen chapter.");
+      setNotice(
+        `Reopened "${data.assignment.topic}" for ${data.assignment.displayName}.`
+      );
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Reopen failed.");
+    }
+  };
+
+  const handleDeleteAssignment = async (id: string) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/admin/assignments/${id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to remove assignment.");
+      setNotice("Removed chapter assignment.");
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Remove failed.");
+    }
+  };
+
+  const handleResolveIssue = async (
+    reqItem: ChapterIssueRequest,
+    action: "reopen" | "reassign" | "resolve"
+  ) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const newTopic =
+        reassignTopics[reqItem.id] || reqItem.requestedTopic || reqItem.topic;
+      const res = await authFetch(
+        `/api/admin/issue-requests/${reqItem.id}/resolve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            newTopic: action === "reassign" ? newTopic : undefined,
+            adminNote: resolveNotes[reqItem.id] || "",
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not update request.");
+      setNotice(
+        action === "reopen"
+          ? `Reopened "${reqItem.topic}" for ${reqItem.displayName}.`
+          : action === "reassign"
+          ? `Reassigned ${reqItem.displayName} to "${newTopic}".`
+          : `Marked request from ${reqItem.displayName} as resolved.`
+      );
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to resolve request.");
+    }
+  };
+
+  const pendingRequests = issueRequests.filter((r) => r.status === "pending");
+  const activeAssignments = assignments.filter((a) => a.status === "assigned");
+  const completedAssignments = assignments.filter(
+    (a) => a.status === "completed"
+  );
+
+  return (
+    <div className="flex flex-col gap-6">
+      {(notice || error) && (
+        <div className="flex flex-col gap-2">
+          {notice && (
+            <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 flex items-center justify-between">
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-emerald-700 font-semibold hover:underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {error && (
+            <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5 flex items-center justify-between">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-red-700 font-semibold hover:underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Top Grid: Create Contributors + Assign Chapter (Portal-Only Gemini/OpenAI) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* 1. Create Contributor Account */}
+        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3.5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+              <UserPlus className="w-4 h-4 text-slate-700" />
+              <span>Add Team Contributor</span>
+            </h2>
+            <span className="text-[11px] font-mono text-slate-500">
+              Portal Only · No-Delete Role
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Contributors sign in to this portal, use Gemini or OpenAI to extract
+            fixed-size chapter sets, can create/assign chapters, and can
+            download all generated{" "}
+            <code className="font-mono">.xlsx</code> +{" "}
+            <code className="font-mono">.zip</code> files (without delete
+            permissions).
+          </p>
+          <form onSubmit={handleCreateUser} className="flex flex-col gap-2.5">
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                placeholder="Username (e.g. rahul)"
+                required
+                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+              <input
+                type="text"
+                value={newDisplayName}
+                onChange={(e) => setNewDisplayName(e.target.value)}
+                placeholder="Full Name"
+                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+            </div>
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Initial Password (min 6 chars)"
+              required
+              minLength={6}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+            />
+            <button
+              type="submit"
+              disabled={creatingUser}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>
+                {creatingUser ? "Creating..." : "Create Contributor"}
+              </span>
+            </button>
+          </form>
+        </section>
+
+        {/* 2. Assign Chapter / Topic to Contributor */}
+        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3.5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-slate-700" />
+              <span>Assign Chapter to User</span>
+            </h2>
+            <span className="text-[11px] font-mono text-slate-500">
+              Fixed Q-Count · Auto-Removes When Done
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Assigned chapters enforce the exact fixed question count before file
+            generation and strictly stay on the chosen chapter. Contributors can
+            also create chapters directly from their workspace.
+          </p>
+          <form onSubmit={handleAssignTopic} className="flex flex-col gap-2.5">
+            <select
+              value={assignUserId || contributors[0]?.id || ""}
+              onChange={(e) => setAssignUserId(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+            >
+              {contributors.length === 0 ? (
+                <option value="">Create a contributor first...</option>
+              ) : (
+                contributors.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.displayName} (@{u.username})
+                  </option>
+                ))
+              )}
+            </select>
+
+            <select
+              value={assignTopic}
+              onChange={(e) => setAssignTopic(e.target.value as ApprovedTopic)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+            >
+              {APPROVED_TOPICS.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+
+            <div className="grid grid-cols-3 gap-2">
+              <select
+                value={assignDiff}
+                onChange={(e) =>
+                  setAssignDiff(e.target.value as DifficultyMode)
+                }
+                className="px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              >
+                <option value="Easy">Easy</option>
+                <option value="Medium">Medium</option>
+                <option value="Hard">Hard</option>
+                <option value="Mixed 20/60/20">Mixed</option>
+              </select>
+              <select
+                value={assignLang}
+                onChange={(e) => setAssignLang(e.target.value as LanguageMode)}
+                className="px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              >
+                <option value="en">EN</option>
+                <option value="en+hi">EN+HI</option>
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={assignSize}
+                onChange={(e) => setAssignSize(e.target.value)}
+                title="Fixed number of questions required before file generation"
+                className="px-2 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={assigning || contributors.length === 0}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg cursor-pointer"
+            >
+              <span>{assigning ? "Assigning..." : "Assign Chapter"}</span>
+            </button>
+          </form>
+        </section>
+      </div>
+
+      {/* Chapter Issue Requests ("Chapter Gone Wrong") */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600" />
+            <h2 className="text-sm font-bold text-slate-900 font-display">
+              Chapter Issue Requests ({pendingRequests.length} Pending ·{" "}
+              {issueRequests.length} Total)
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => void onRefreshAdminData()}
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {issueRequests.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            No chapter correction requests submitted yet. Contributors can
+            report if a chapter went wrong directly from their portal workspace.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200">
+            {issueRequests.map((req) => (
+              <div
+                key={req.id}
+                className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+              >
+                <div className="flex flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-bold text-slate-900">
+                      {req.displayName} (@{req.username})
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-mono font-semibold text-slate-800">
+                      {req.topic}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                        req.status === "pending"
+                          ? "bg-amber-100 text-amber-900"
+                          : "bg-emerald-100 text-emerald-900"
+                      }`}
+                    >
+                      {req.status.replace(/_/g, " ").toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700">{req.reason}</p>
+                  {req.requestedTopic && (
+                    <p className="text-[11px] text-slate-500">
+                      Requested replacement chapter:{" "}
+                      <strong className="text-slate-800">
+                        {req.requestedTopic}
+                      </strong>
+                    </p>
+                  )}
+                  {req.adminNote && (
+                    <p className="text-[11px] text-emerald-700">
+                      Admin Note: {req.adminNote}
+                    </p>
+                  )}
+                </div>
+
+                {req.status === "pending" && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={resolveNotes[req.id] || ""}
+                      onChange={(e) =>
+                        setResolveNotes((prev) => ({
+                          ...prev,
+                          [req.id]: e.target.value,
+                        }))
+                      }
+                      placeholder="Optional note to user..."
+                      className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md w-44"
+                    />
+                    <select
+                      value={
+                        reassignTopics[req.id] ||
+                        req.requestedTopic ||
+                        req.topic
+                      }
+                      onChange={(e) =>
+                        setReassignTopics((prev) => ({
+                          ...prev,
+                          [req.id]: e.target.value as ApprovedTopic,
+                        }))
+                      }
+                      className="px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md max-w-[165px]"
+                    >
+                      {APPROVED_TOPICS.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleResolveIssue(req, "reopen")}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                    >
+                      Reopen Chapter
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleResolveIssue(req, "reassign")}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Reassign Topic
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleResolveIssue(req, "resolve")}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Team Members Directory */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-slate-700" />
+            <h2 className="text-sm font-bold text-slate-900 font-display">
+              Team Accounts ({contributors.length} Contributors)
+            </h2>
+          </div>
+          <span className="text-xs font-mono text-slate-500">
+            Web Portal · Gemini / OpenAI
+          </span>
+        </div>
+        {contributors.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            No contributors created yet. Use &ldquo;Add Team Contributor&rdquo;
+            above to create accounts for your team members.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-900 text-white font-mono text-[11px]">
+                  <th className="py-2.5 px-4">Contributor</th>
+                  <th className="py-2.5 px-4">Permissions</th>
+                  <th className="py-2.5 px-4">Assigned / Completed</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {contributors.map((u) => {
+                  const userActive = assignments.filter(
+                    (a) => a.userId === u.id && a.status === "assigned"
+                  );
+                  const userDone = assignments.filter(
+                    (a) => a.userId === u.id && a.status === "completed"
+                  );
+                  return (
+                    <tr key={u.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-4">
+                        <div className="font-semibold text-slate-900">
+                          {u.displayName}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          @{u.username}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-600">
+                        Add Chapters · Extract (Gemini/OpenAI) · Download All
+                        Files · No Delete
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-700">
+                        <strong>{userActive.length}</strong> active ·{" "}
+                        <span className="text-emerald-700">
+                          {userDone.length} done
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteUser(u)}
+                          className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                          title="Delete contributor account"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Active & Completed Chapter Assignments */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200">
+            <h3 className="text-sm font-bold text-slate-900 font-display">
+              Active Assigned Chapters ({activeAssignments.length})
+            </h3>
+          </div>
+          {activeAssignments.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No active chapters assigned right now.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {activeAssignments.map((a) => (
+                <div
+                  key={a.id}
+                  className="px-4 py-3 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      {a.topic}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {a.displayName} (@{a.username}) · {a.difficultyMode} ·
+                      Fixed {a.targetSetSize} Qs · {a.languageMode}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteAssignment(a.id)}
+                    className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                    title="Remove assignment"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200">
+            <h3 className="text-sm font-bold text-slate-900 font-display">
+              Completed &amp; Removed Chapters ({completedAssignments.length})
+            </h3>
+          </div>
+          {completedAssignments.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              Completed chapters appear here automatically after contributors
+              finish their sets.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {completedAssignments.map((a) => (
+                <div
+                  key={a.id}
+                  className="px-4 py-3 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      {a.topic}{" "}
+                      {a.completedQuestionRange && (
+                        <span className="font-mono text-emerald-700 font-normal">
+                          ({a.completedQuestionRange})
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {a.displayName} (@{a.username}) · Completed{" "}
+                      {a.completedAt
+                        ? new Date(a.completedAt).toLocaleString()
+                        : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleReopenAssignment(a.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                    title="Reopen chapter for this user"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reopen</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};

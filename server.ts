@@ -21,6 +21,37 @@ import {
   EXCEL_HEADERS,
   QuestionRow,
 } from "./src/data/physicsPresets";
+import {
+  authenticateUser,
+  ChapterIssueRequest,
+  claimFirstRunAdmin,
+  createContributorUser,
+  createIssueRequest,
+  createTopicAssignment,
+  deleteContributorUser,
+  getActiveAssignedTopicsForUser,
+  getPortalSettings,
+  getUserById,
+  getUserByTelegramChatId,
+  hasEnvAdminPasscode,
+  issueSessionToken,
+  IssueType,
+  linkTelegramByCode,
+  listAllUsers,
+  listAssignments,
+  listIssueRequests,
+  markAssignmentCompleted,
+  needsFirstRunAdminSetup,
+  removeAssignmentByAdmin,
+  reopenAssignmentByAdmin,
+  resolveIssueRequest,
+  revokeSessionToken,
+  SafePortalUser,
+  TopicAssignment,
+  updatePortalSettings,
+  updateUserDetails,
+  verifySessionToken,
+} from "./server/rbacStore";
 
 dotenv.config();
 
@@ -124,6 +155,12 @@ interface GeneratedArchiveBundle {
   source: "telegram" | "studio";
   chatId?: string;
   senderName?: string;
+  createdByUserId?: string;
+  createdByUsername?: string;
+  createdByName?: string;
+  assignmentId?: string;
+  sharedWithAdmin?: boolean;
+  sharedAt?: string;
 }
 
 const ARCHIVES_DISK_PATH = path.resolve(__dirname, ".generated_archives.json");
@@ -211,6 +248,7 @@ let lastTelegramUpdateId = 0;
 let isPollingInProgress = false;
 let webhookClearedForPolling = false;
 let lastPollAt: string | null = null;
+let detectedBotUsername = "";
 
 // Seed initial team allowlist from TELEGRAM_ALLOWED_CHAT_IDS if set
 const initialEnvIds = (process.env.TELEGRAM_ALLOWED_CHAT_IDS || "")
@@ -1103,6 +1141,27 @@ function advanceGlobalAndChatSequence(lastUsedId: string, chatId?: string): stri
   return adminSetRules.nextGlobalStartId;
 }
 
+function hasIdCollisionWithArchives(candidateIds: string[]): boolean {
+  if (candidateIds.length === 0) return false;
+  const candidateSet = new Set(candidateIds.map((id) => id.toUpperCase()));
+  for (const arch of generatedArchives) {
+    for (const q of arch.questions) {
+      if (candidateSet.has(String(q.Question_ID || "").toUpperCase())) {
+        return true;
+      }
+    }
+  }
+  const firstParsed = parseStartId(candidateIds[0]);
+  const globalParsed = parseStartId(adminSetRules.nextGlobalStartId);
+  if (
+    firstParsed.prefix === globalParsed.prefix &&
+    firstParsed.num < globalParsed.num
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function createAndStoreArchiveBundle(args: {
   questions: QuestionRow[];
   svgs: Record<string, string>;
@@ -1111,13 +1170,44 @@ async function createAndStoreArchiveBundle(args: {
   source: "telegram" | "studio";
   chatId?: string;
   senderName?: string;
+  createdByUserId?: string;
+  createdByUsername?: string;
+  createdByName?: string;
+  assignmentId?: string;
+  sharedWithAdmin?: boolean;
 }): Promise<{
   archive: GeneratedArchiveBundle;
   xlsxBuffer: Buffer;
   zipBuffer: Buffer;
   nextStartId: string;
+  completedAssignment: TopicAssignment | null;
 }> {
-  const uniqueIds = getUniqueQuestionIds(args.questions);
+  let finalQuestions = args.questions;
+  let finalSvgs = args.svgs;
+  const incomingIds = getUniqueQuestionIds(finalQuestions);
+
+  // Guarantee globally unique non-repeating Question_IDs across all concurrent users
+  if (hasIdCollisionWithArchives(incomingIds)) {
+    const rawSvgArr = Object.entries(finalSvgs).map(([filename, svgXml]) => ({
+      filename,
+      svgXml,
+    }));
+    const reseq = normalizeAndSequenceExtracted({
+      rawQuestions: finalQuestions,
+      rawSvgs: rawSvgArr,
+      topic: args.topic,
+      difficultyMode: args.difficultyMode,
+      startId: adminSetRules.nextGlobalStartId,
+      maxUniqueCap: 200,
+    });
+    finalQuestions = reseq.questions.map((rq, idx) => ({
+      ...rq,
+      Difficulty: finalQuestions[idx]?.Difficulty || rq.Difficulty,
+    }));
+    finalSvgs = reseq.svgs;
+  }
+
+  const uniqueIds = getUniqueQuestionIds(finalQuestions);
   const startId = uniqueIds[0] || adminSetRules.nextGlobalStartId;
   const endId = uniqueIds[uniqueIds.length - 1] || startId;
   const baseName = buildMatchingBaseName(
@@ -1129,8 +1219,11 @@ async function createAndStoreArchiveBundle(args: {
   const xlsxFilename = `${baseName}.xlsx`;
   const zipFilename = `${baseName}.zip`;
 
-  const xlsxBuffer = buildExcelBufferFromQuestions(args.questions);
-  const zipBuffer = await buildMatchingZipBuffer(args.svgs, baseName);
+  const xlsxBuffer = buildExcelBufferFromQuestions(finalQuestions);
+  const zipBuffer = await buildMatchingZipBuffer(finalSvgs, baseName);
+
+  const nowIso = new Date().toISOString();
+  const isShared = args.sharedWithAdmin !== false;
 
   const archive: GeneratedArchiveBundle = {
     id: `arch_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
@@ -1142,15 +1235,21 @@ async function createAndStoreArchiveBundle(args: {
     startId,
     endId,
     uniqueQuestionCount: uniqueIds.length,
-    svgCount: Object.keys(args.svgs).length,
-    questions: args.questions,
-    svgs: args.svgs,
+    svgCount: Object.keys(finalSvgs).length,
+    questions: finalQuestions,
+    svgs: finalSvgs,
     xlsxBase64: xlsxBuffer.toString("base64"),
     zipBase64: zipBuffer.toString("base64"),
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
     source: args.source,
     chatId: args.chatId,
     senderName: args.senderName,
+    createdByUserId: args.createdByUserId,
+    createdByUsername: args.createdByUsername,
+    createdByName: args.createdByName,
+    assignmentId: args.assignmentId,
+    sharedWithAdmin: isShared,
+    sharedAt: isShared ? nowIso : undefined,
   };
 
   generatedArchives.unshift(archive);
@@ -1159,7 +1258,21 @@ async function createAndStoreArchiveBundle(args: {
   }
 
   const nextStartId = advanceGlobalAndChatSequence(endId, args.chatId);
-  return { archive, xlsxBuffer, zipBuffer, nextStartId };
+
+  // Auto-remove/complete the contributor's assigned topic once the set is finished
+  let completedAssignment: TopicAssignment | null = null;
+  if (args.createdByUserId) {
+    completedAssignment = markAssignmentCompleted({
+      userId: args.createdByUserId,
+      assignmentId: args.assignmentId,
+      topic: args.topic,
+      archiveId: archive.id,
+      baseName: archive.baseName,
+      questionRange: `${startId}–${endId}`,
+    });
+  }
+
+  return { archive, xlsxBuffer, zipBuffer, nextStartId, completedAssignment };
 }
 
 function sliceAccumulatorQuestions(
@@ -1231,9 +1344,12 @@ function sliceAccumulatorQuestions(
 }
 
 function isAllowedTelegramChat(chatId: string): boolean {
+  const cleanId = String(chatId).trim();
+  // Always permit any active registered Portal User (Admin or Contributor) linked to this Telegram Chat ID
+  if (getUserByTelegramChatId(cleanId)) return true;
   if (!teamRestrictEnabled) return true;
   if (runtimeAllowedTeam.size === 0) return true;
-  return runtimeAllowedTeam.has(String(chatId).trim());
+  return runtimeAllowedTeam.has(cleanId);
 }
 
 function verifyWebhookSecretHeader(headerVal: string | undefined): boolean {
@@ -1393,6 +1509,37 @@ interface TelegramUpdatePayload {
   };
 }
 
+async function forwardArchiveToAdminTelegram(
+  botToken: string,
+  archive: GeneratedArchiveBundle,
+  sharedByLabel: string
+): Promise<boolean> {
+  const settings = getPortalSettings();
+  const adminChatId = settings.adminTelegramChatId?.trim();
+  if (!adminChatId || adminChatId === archive.chatId) return false;
+  try {
+    await sendTelegramDocumentBuffer(
+      botToken,
+      adminChatId,
+      archive.xlsxFilename,
+      Buffer.from(archive.xlsxBase64, "base64"),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      `📤 Shared with Admin by ${sharedByLabel}\n📚 Topic: ${archive.topic} | ${archive.difficultyMode}\n🔢 Unique IDs: ${archive.startId}–${archive.endId} (${archive.uniqueQuestionCount} MCQs)`
+    );
+    await sendTelegramDocumentBuffer(
+      botToken,
+      adminChatId,
+      archive.zipFilename,
+      Buffer.from(archive.zipBase64, "base64"),
+      "application/zip",
+      `📐 Matching diagram bundle (${archive.zipFilename} · ${archive.svgCount} SVG files)`
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function finalizeAndSendTelegramBundle(args: {
   botToken: string;
   chatId: string;
@@ -1403,8 +1550,10 @@ async function finalizeAndSendTelegramBundle(args: {
   difficultyMode: DifficultyMode;
   usedProvider: string;
   overflowNotice?: string;
+  portalUser?: SafePortalUser | null;
+  assignmentId?: string;
 }): Promise<GeneratedArchiveBundle> {
-  const { archive, xlsxBuffer, zipBuffer, nextStartId } =
+  const { archive, xlsxBuffer, zipBuffer, nextStartId, completedAssignment } =
     await createAndStoreArchiveBundle({
       questions: args.questions,
       svgs: args.svgs,
@@ -1413,12 +1562,17 @@ async function finalizeAndSendTelegramBundle(args: {
       source: "telegram",
       chatId: args.chatId,
       senderName: args.senderName,
+      createdByUserId: args.portalUser?.id,
+      createdByUsername: args.portalUser?.username,
+      createdByName: args.portalUser?.displayName || args.senderName,
+      assignmentId: args.assignmentId,
+      sharedWithAdmin: true,
     });
 
   // Build concise answer key summary
   const seenIds = new Set<string>();
   const keyLines: string[] = [];
-  for (const q of args.questions) {
+  for (const q of archive.questions) {
     if (!seenIds.has(q.Question_ID)) {
       seenIds.add(q.Question_ID);
       keyLines.push(
@@ -1429,9 +1583,13 @@ async function finalizeAndSendTelegramBundle(args: {
     }
   }
 
-  const summaryCaption = `✅ ${archive.xlsxFilename} (${archive.uniqueQuestionCount} Questions: ${archive.startId}–${archive.endId})\n📚 Topic: ${args.topic} | Mode: ${
+  const completionLine = completedAssignment
+    ? `\n🎯 Assigned chapter "${completedAssignment.topic}" is now DONE, removed from your active queue, and shared with Admin!`
+    : "";
+
+  const summaryCaption = `✅ ${archive.xlsxFilename} (${archive.uniqueQuestionCount} Unique Questions: ${archive.startId}–${archive.endId})\n📚 Topic: ${args.topic} | Mode: ${
     args.difficultyMode
-  } | Next Set Starts At: ${nextStartId}\n\nVerified Answer Key:\n${keyLines.join("\n")}`;
+  } | Next Global ID: ${nextStartId}${completionLine}\n\nVerified Answer Key:\n${keyLines.join("\n")}`;
 
   // 1. Send <Topic>_<Difficulty>_<StartID>-<EndID>.xlsx
   await sendTelegramDocumentBuffer(
@@ -1444,7 +1602,7 @@ async function finalizeAndSendTelegramBundle(args: {
   );
 
   // 2. Always send matching <Topic>_<Difficulty>_<StartID>-<EndID>.zip (exact same base filename!)
-  const svgEntries = Object.entries(args.svgs);
+  const svgEntries = Object.entries(archive.svgs);
   await sendTelegramDocumentBuffer(
     args.botToken,
     args.chatId,
@@ -1459,6 +1617,12 @@ async function finalizeAndSendTelegramBundle(args: {
         : "0 diagrams required for this set"
     })${args.overflowNotice ? `\n\n${args.overflowNotice}` : ""}`
   );
+
+  // 3. Automatically share a copy to Admin's Telegram chat if configured
+  const sharedByLabel = args.portalUser
+    ? `${args.portalUser.displayName} (@${args.portalUser.username})`
+    : args.senderName;
+  await forwardArchiveToAdminTelegram(args.botToken, archive, sharedByLabel);
 
   return archive;
 }
@@ -1481,6 +1645,42 @@ async function autoProcessAndReplyTelegramItem(
   }
 
   try {
+    const portalUser = getUserByTelegramChatId(item.chatId);
+    const isContributor = portalUser?.role === "contributor";
+
+    // Enforce assigned-topic-only rule for Contributors!
+    let activeAssignment: TopicAssignment | undefined;
+    if (isContributor && portalUser) {
+      const assignedList = getActiveAssignedTopicsForUser(portalUser.id);
+      if (assignedList.length === 0) {
+        item.autoReplyStatus = "failed";
+        item.autoReplySummary =
+          "No active assigned topics (all completed or awaiting Admin assignment).";
+        await sendTelegramMessage(
+          botToken,
+          item.chatId,
+          `📭 Hi ${portalUser.displayName}, you currently have NO active assigned chapters (completed chapters are automatically removed).\n\n• Wait for the Admin to assign your next chapter.\n• If a chapter went wrong and needs reopening, send:\n/report <explain what went wrong>`
+        );
+        return;
+      }
+
+      const existingAccForContrib = chatAccumulators.get(item.chatId);
+      if (existingAccForContrib) {
+        activeAssignment = assignedList.find(
+          (a) => a.topic === existingAccForContrib.topic
+        );
+      }
+      if (!activeAssignment && item.caption) {
+        const captionTopic = matchApprovedTopicFuzzy(item.caption);
+        if (captionTopic) {
+          activeAssignment = assignedList.find((a) => a.topic === captionTopic);
+        }
+      }
+      if (!activeAssignment) {
+        activeAssignment = assignedList[0];
+      }
+    }
+
     // Check if there is an active partial accumulation set for this chat
     const existingAcc = chatAccumulators.get(item.chatId);
     const existingUniqueIds = existingAcc
@@ -1491,23 +1691,40 @@ async function autoProcessAndReplyTelegramItem(
         ? getNextSequentialStartId(
             existingUniqueIds[existingUniqueIds.length - 1]
           )
-        : chatConfig.startId;
+        : adminSetRules.nextGlobalStartId;
 
-    const targetSize = adminSetRules.targetSetSize;
-    const isLocked = adminSetRules.lockSetSize;
+    const effectiveTopic: ApprovedTopic = activeAssignment
+      ? activeAssignment.topic
+      : existingAcc
+      ? existingAcc.topic
+      : chatConfig.topic;
+    const effectiveDifficulty: DifficultyMode = activeAssignment
+      ? activeAssignment.difficultyMode
+      : chatConfig.difficultyMode;
+    const effectiveLanguage: "en" | "en+hi" = activeAssignment
+      ? activeAssignment.languageMode
+      : chatConfig.languageMode;
+    const effectiveAutoDetect = activeAssignment
+      ? false
+      : existingAcc
+      ? false
+      : shouldAutoDetectTopic;
+
+    const targetSize = activeAssignment
+      ? activeAssignment.targetSetSize
+      : adminSetRules.targetSetSize;
+    const isLocked = isContributor ? true : adminSetRules.lockSetSize;
 
     await sendTelegramMessage(
       botToken,
       item.chatId,
-      `⏳ Solving Physics MCQs & generating standalone SVGs...\n• Topic: ${
-        existingAcc
-          ? `${existingAcc.topic} (Continuing Active Set)`
-          : shouldAutoDetectTopic
+      `⏳ Solving Physics MCQs & generating standalone SVGs...\n• Assigned Topic: ${
+        effectiveAutoDetect
           ? "Auto-Detecting from image/PDF (20 JEE Main Topics)"
-          : chatConfig.topic
-      }\n• Difficulty: ${chatConfig.difficultyMode}\n• Continuing Sequence From: ${effectiveUploadStartId}${
+          : effectiveTopic
+      }${activeAssignment ? " (Locked to Assignment)" : ""}\n• Difficulty: ${effectiveDifficulty}\n• Continuing Unique Sequence From: ${effectiveUploadStartId}${
         isLocked
-          ? ` (Locked Set Rule: ${existingUniqueIds.length}/${targetSize} collected so far)`
+          ? ` (Target Set: ${existingUniqueIds.length}/${targetSize} collected so far)`
           : ""
       }`
     );
@@ -1515,10 +1732,10 @@ async function autoProcessAndReplyTelegramItem(
     const extracted = await runUniversalPhysicsExtraction({
       files,
       rawText: !item.base64 ? item.textContent : undefined,
-      topic: existingAcc ? existingAcc.topic : chatConfig.topic,
-      autoDetectTopic: existingAcc ? false : shouldAutoDetectTopic,
-      difficultyMode: chatConfig.difficultyMode,
-      languageMode: chatConfig.languageMode,
+      topic: effectiveTopic,
+      autoDetectTopic: effectiveAutoDetect,
+      difficultyMode: effectiveDifficulty,
+      languageMode: effectiveLanguage,
       startId: effectiveUploadStartId,
       provider: "auto",
     });
@@ -1529,7 +1746,9 @@ async function autoProcessAndReplyTelegramItem(
       );
     }
 
-    const finalTopic: ApprovedTopic = existingAcc
+    const finalTopic: ApprovedTopic = activeAssignment
+      ? activeAssignment.topic
+      : existingAcc
       ? existingAcc.topic
       : extracted.detectedTopic || chatConfig.topic;
 
@@ -1537,7 +1756,7 @@ async function autoProcessAndReplyTelegramItem(
       rawQuestions: extracted.questions,
       rawSvgs: extracted.svgs,
       topic: finalTopic,
-      difficultyMode: chatConfig.difficultyMode,
+      difficultyMode: effectiveDifficulty,
       startId: effectiveUploadStartId,
       maxUniqueCap: 100,
     });
@@ -1562,8 +1781,8 @@ async function autoProcessAndReplyTelegramItem(
       const updatedAcc: ActiveSetAccumulator = {
         chatId: item.chatId,
         topic: finalTopic,
-        difficultyMode: chatConfig.difficultyMode,
-        languageMode: chatConfig.languageMode,
+        difficultyMode: effectiveDifficulty,
+        languageMode: effectiveLanguage,
         setStartId,
         questions: mergedQuestions,
         svgs: mergedSvgs,
@@ -1585,14 +1804,14 @@ async function autoProcessAndReplyTelegramItem(
 
       const partialBaseName = buildMatchingBaseName(
         finalTopic,
-        chatConfig.difficultyMode,
+        effectiveDifficulty,
         setStartId,
         lastCollectedId
       );
 
       item.extractedBundle = {
         topic: finalTopic,
-        difficultyMode: chatConfig.difficultyMode,
+        difficultyMode: effectiveDifficulty,
         startId: setStartId,
         endId: lastCollectedId,
         baseName: partialBaseName,
@@ -1608,7 +1827,11 @@ async function autoProcessAndReplyTelegramItem(
       await sendTelegramMessage(
         botToken,
         item.chatId,
-        `📥 Added ${newUniqueIds.length} question(s) (${newlySequenced.startId}–${newlySequenced.endId}) to your active ${finalTopic} set!\n\n📊 Locked Set Progress: ${totalUniqueIds.length} / ${targetSize} questions collected (${setStartId}–${lastCollectedId})\n⏳ Remaining Needed: ${remainingNeeded} more question(s) to complete ${setStartId}–${targetEndId}\n\n👉 Please upload the next image/PDF for the remaining ${remainingNeeded} question(s) (IDs will automatically continue from ${nextExpectedId}).\n\n💡 Commands: /export (force-generate ${totalUniqueIds.length}-question set now) | /setsize 30 (Admin change target size) | /resetset (clear active buffer)`
+        `📥 Added ${newUniqueIds.length} question(s) (${newlySequenced.startId}–${newlySequenced.endId}) to your ${finalTopic} set!\n\n📊 Progress: ${totalUniqueIds.length} / ${targetSize} questions collected (${setStartId}–${lastCollectedId})\n⏳ Remaining Needed: ${remainingNeeded} more question(s) to finish ${setStartId}–${targetEndId}\n\n👉 Please upload the next image/PDF for the remaining ${remainingNeeded} question(s) (IDs continue from ${nextExpectedId}).${
+          isContributor
+            ? `\n\n💡 Commands: /mytopics | /status | /report <reason>`
+            : `\n\n💡 Commands: /export | /setsize 30 | /resetset`
+        }`
       );
       return;
     }
@@ -1619,7 +1842,6 @@ async function autoProcessAndReplyTelegramItem(
     let lastGeneratedArchive: GeneratedArchiveBundle | null = null;
 
     if (!isLocked) {
-      // Finalize all collected questions in one set
       chatAccumulators.delete(item.chatId);
       lastGeneratedArchive = await finalizeAndSendTelegramBundle({
         botToken,
@@ -1628,12 +1850,16 @@ async function autoProcessAndReplyTelegramItem(
         questions: workingQuestions,
         svgs: workingSvgs,
         topic: finalTopic,
-        difficultyMode: chatConfig.difficultyMode,
+        difficultyMode: effectiveDifficulty,
         usedProvider: extracted.usedProvider,
+        portalUser,
+        assignmentId: activeAssignment?.id,
       });
     } else {
-      // Finalize in exact batches of targetSize (e.g., 20 or 30 questions per set)
+      // Finalize exact batch of targetSize (for contributor, complete the single assigned chapter cleanly)
+      let completedOnce = false;
       while (getUniqueQuestionIds(workingQuestions).length >= targetSize) {
+        if (isContributor && completedOnce) break;
         const currentIds = getUniqueQuestionIds(workingQuestions);
         const batchEndId = currentIds[targetSize - 1];
         const nextSetStartId = getNextSequentialStartId(batchEndId);
@@ -1649,16 +1875,8 @@ async function autoProcessAndReplyTelegramItem(
           sliced.remainingQuestions
         ).length;
         const overflowNotice =
-          remUniqueCount > 0 && remUniqueCount < targetSize
-            ? `⏭️ ${remUniqueCount} extra question(s) (${
-                getUniqueQuestionIds(sliced.remainingQuestions)[0]
-              }–${
-                getUniqueQuestionIds(sliced.remainingQuestions)[
-                  remUniqueCount - 1
-                ]
-              }) rolled over to start your next ${targetSize}-question set (${remUniqueCount}/${targetSize} collected — upload ${
-                targetSize - remUniqueCount
-              } more to complete it).`
+          !isContributor && remUniqueCount > 0 && remUniqueCount < targetSize
+            ? `⏭️ ${remUniqueCount} extra question(s) rolled over to start your next ${targetSize}-question set (${remUniqueCount}/${targetSize} collected).`
             : undefined;
 
         lastGeneratedArchive = await finalizeAndSendTelegramBundle({
@@ -1668,23 +1886,25 @@ async function autoProcessAndReplyTelegramItem(
           questions: sliced.takenQuestions,
           svgs: sliced.takenSvgs,
           topic: finalTopic,
-          difficultyMode: chatConfig.difficultyMode,
+          difficultyMode: effectiveDifficulty,
           usedProvider: extracted.usedProvider,
           overflowNotice,
+          portalUser,
+          assignmentId: activeAssignment?.id,
         });
 
-        workingQuestions = sliced.remainingQuestions;
-        workingSvgs = sliced.remainingSvgs;
+        completedOnce = true;
+        workingQuestions = isContributor ? [] : sliced.remainingQuestions;
+        workingSvgs = isContributor ? {} : sliced.remainingSvgs;
       }
 
-      // If any overflow questions remain (< targetSize), keep them in the accumulator for the next set!
       const leftoverIds = getUniqueQuestionIds(workingQuestions);
-      if (leftoverIds.length > 0) {
+      if (!isContributor && leftoverIds.length > 0) {
         chatAccumulators.set(item.chatId, {
           chatId: item.chatId,
           topic: finalTopic,
-          difficultyMode: chatConfig.difficultyMode,
-          languageMode: chatConfig.languageMode,
+          difficultyMode: effectiveDifficulty,
+          languageMode: effectiveLanguage,
           setStartId: leftoverIds[0],
           questions: workingQuestions,
           svgs: workingSvgs,
@@ -1711,7 +1931,7 @@ async function autoProcessAndReplyTelegramItem(
         usedProvider: extracted.usedProvider,
       };
       item.autoReplyStatus = "completed";
-      item.autoReplySummary = `Generated & archived ${lastGeneratedArchive.xlsxFilename} + ${lastGeneratedArchive.zipFilename} (${lastGeneratedArchive.uniqueQuestionCount} MCQs, ${lastGeneratedArchive.svgCount} SVGs). Next ID: ${adminSetRules.nextGlobalStartId}`;
+      item.autoReplySummary = `Generated & shared ${lastGeneratedArchive.xlsxFilename} + ${lastGeneratedArchive.zipFilename} (${lastGeneratedArchive.uniqueQuestionCount} MCQs). Next ID: ${adminSetRules.nextGlobalStartId}`;
     }
   } catch (err: unknown) {
     const cleanErr = formatCleanApiError(err);
@@ -1720,7 +1940,7 @@ async function autoProcessAndReplyTelegramItem(
     await sendTelegramMessage(
       botToken,
       item.chatId,
-      `⚠️ Automatic extraction encountered an error: ${cleanErr}\n\nYour file "${item.fileName}" is saved in the JEE Physics Ingestion Studio inbox—open the Telegram Upload tab in the web app to extract or switch AI Engine (Gemini / OpenAI GPT-4o).`
+      `⚠️ Automatic extraction encountered an error: ${cleanErr}\n\nYour file "${item.fileName}" is saved in the portal inbox.`
     );
   }
 }
@@ -1755,6 +1975,38 @@ async function ingestTelegramUpdate(
   const caption = (msg.caption || "").trim();
   const textContent = (msg.text || "").trim();
 
+  // Allow /link <CODE> even before allowlist check so Contributors can self-link their Telegram account
+  if (textContent.toLowerCase().startsWith("/link")) {
+    const codeArg = textContent.split(/\s+/)[1] || "";
+    const linked = linkTelegramByCode(codeArg, chatId);
+    if (sendAck) {
+      if (linked) {
+        const assigned = getActiveAssignedTopicsForUser(linked.id);
+        const topicSummary =
+          assigned.length > 0
+            ? assigned
+                .map(
+                  (a, idx) =>
+                    `${idx + 1}. ${a.topic} (${a.difficultyMode} · ${a.targetSetSize} Qs)`
+                )
+                .join("\n")
+            : "None assigned yet — wait for Admin to assign your chapter.";
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `✅ Telegram Linked Successfully!\n👤 Account: ${linked.displayName} (@${linked.username})\n🛡️ Role: ${linked.role.toUpperCase()}\n\n📚 Active Assigned Chapters:\n${topicSummary}\n\nJust upload your Physics PDF/photos here. Questions will be uniquely numbered and shared automatically with Admin upon completion!`
+        );
+      } else {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `❌ Invalid link code. Sign in to the web portal, copy your Telegram Link Code (e.g. TG-A1B2C3), and send:\n/link TG-A1B2C3`
+        );
+      }
+    }
+    return null;
+  }
+
   // Always allow /myid or /id so any team member or group can look up their Chat ID to be authorized
   if (
     textContent.toLowerCase().startsWith("/myid") ||
@@ -1762,13 +2014,18 @@ async function ingestTelegramUpdate(
   ) {
     if (sendAck) {
       const authorized = isAllowedTelegramChat(chatId);
+      const linkedUser = getUserByTelegramChatId(chatId);
       await sendTelegramMessage(
         botToken,
         chatId,
-        `🆔 Telegram Chat ID: ${chatId}\n👤 User / Chat: ${senderName}\n🔐 Upload Permission: ${
+        `🆔 Telegram Chat ID: ${chatId}\n👤 User / Chat: ${senderName}${
+          linkedUser
+            ? `\n🔗 Linked Portal Account: ${linkedUser.displayName} (@${linkedUser.username} · ${linkedUser.role})`
+            : ""
+        }\n🔐 Upload Permission: ${
           authorized
             ? "✅ Authorized (Ready to upload Physics photos/PDFs)"
-            : "🔒 Restricted (Share this Chat ID with the Studio Admin to authorize)"
+            : "🔒 Restricted (Use /link <CODE> from your portal or share this Chat ID with Admin)"
         }`
       );
     }
@@ -1780,15 +2037,17 @@ async function ingestTelegramUpdate(
       await sendTelegramMessage(
         botToken,
         chatId,
-        `🔒 Access Restricted: Your Telegram Chat ID (${chatId}) is not yet on the authorized team allowlist.\n\nSend your Chat ID (${chatId}) to the Studio Admin so they can add you in the Telegram Upload → Team Access panel (or in TELEGRAM_ALLOWED_CHAT_IDS).`
+        `🔒 Access Restricted: Your Telegram Chat ID (${chatId}) is not linked or authorized yet.\n\nSend /link <YOUR_CODE> from the web portal, or share Chat ID ${chatId} with your Admin.`
       );
     }
     return null;
   }
 
   const currentCfg = getChatConfig(chatId);
+  const linkedPortalUser = getUserByTelegramChatId(chatId);
+  const isContributor = linkedPortalUser?.role === "contributor";
 
-  // Handle Bot Commands (/start, /help, /setsize, /lockset, /status, /export, /resetset, /topic, /difficulty, /startid)
+  // Handle Bot Commands
   if (textContent.startsWith("/")) {
     const [cmdRaw, ...rest] = textContent.split(/\s+/);
     const cmd = cmdRaw.toLowerCase().split("@")[0];
@@ -1798,22 +2057,156 @@ async function ingestTelegramUpdate(
       ? getUniqueQuestionIds(activeAcc.questions).length
       : 0;
 
-    if (cmd === "/start" || cmd === "/help") {
+    if (cmd === "/mytopics") {
+      if (sendAck) {
+        if (!linkedPortalUser) {
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `ℹ️ Your Telegram chat is not linked to a specific contributor profile yet. Send /link <CODE> to see your assigned chapters.`
+          );
+          return null;
+        }
+        const activeList = getActiveAssignedTopicsForUser(linkedPortalUser.id);
+        const completedList = listAssignments({
+          userId: linkedPortalUser.id,
+          status: "completed",
+        });
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `📚 Assigned Chapters for ${linkedPortalUser.displayName}:\n${
+            activeList.length > 0
+              ? activeList
+                  .map(
+                    (a, idx) =>
+                      `${idx + 1}. ${a.topic} (${a.difficultyMode} · ${a.targetSetSize} Qs)`
+                  )
+                  .join("\n")
+              : "None active (all assigned chapters completed & removed!)."
+          }\n\n✅ Completed Chapters: ${completedList.length}\n💡 If a chapter went wrong, send: /report <reason>`
+        );
+      }
+      return null;
+    }
+
+    if (cmd === "/report") {
+      if (!linkedPortalUser) {
+        if (sendAck) {
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `⚠️ Link your portal account first with /link <CODE> to submit a chapter issue request to Admin.`
+          );
+        }
+        return null;
+      }
+      if (!argStr || argStr.length < 4) {
+        if (sendAck) {
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `⚠️ Please describe what went wrong with the chapter, e.g.:\n/report Wrong chapter PDF uploaded for Kinematics, please reopen`
+          );
+        }
+        return null;
+      }
+      const userAssignments = listAssignments({ userId: linkedPortalUser.id });
+      const detectedTopic =
+        matchApprovedTopicFuzzy(argStr) ||
+        userAssignments[0]?.topic ||
+        "Kinematics";
+      const reqItem = createIssueRequest({
+        user: linkedPortalUser,
+        assignmentId: userAssignments.find((a) => a.topic === detectedTopic)?.id,
+        topic: detectedTopic,
+        issueType: "wrong_chapter",
+        reason: argStr,
+      });
       if (sendAck) {
         await sendTelegramMessage(
           botToken,
           chatId,
-          `JEE Main Physics Ingestion & SVG Bot is active!\n👤 Team Member: ${senderName} (Chat ID: ${chatId})\n\nSend any Physics MCQ photo or PDF. I will solve the questions, generate standalone SVGs, accumulate uploads until the locked set size (${adminSetRules.targetSetSize} questions) is reached, and reply with matching files:\n1. <Topic>_<Difficulty>_<StartID>-<EndID>.xlsx\n2. <Topic>_<Difficulty>_<StartID>-<EndID>.zip (exact same base filename!)\n\nCurrent Rules & Settings:\n• Target Set Size (Admin Rule): ${adminSetRules.targetSetSize} questions (${
-            adminSetRules.lockSetSize ? "🔒 Locked" : "🔓 Unlocked"
-          })\n• Active Partial Set: ${accCount} / ${
-            adminSetRules.targetSetSize
-          } collected\n• Next Question_ID Sequence: ${
-            currentCfg.startId
-          } (Never repeats)\n• Topic: ${
-            currentCfg.topicPinnedByUser
-              ? `${currentCfg.topic} (Pinned)`
-              : "Auto-Detect from uploaded image/PDF"
-          }\n• Difficulty: ${currentCfg.difficultyMode}\n\nAdmin & Team Commands:\n/setsize 30 — Change locked questions per set (e.g. 20, 30, 50)\n/lockset on|off — Toggle waiting for full set before generating\n/status — Check active accumulated question count & next ID\n/export — Force-generate current partial set immediately\n/resetset — Clear current partial set buffer\n/topic Kinematics (or /topic auto)\n/difficulty Easy\n/startid Q041`
+          `📩 Chapter Issue Request Sent to Admin!\n• Request ID: ${reqItem.id}\n• Chapter: ${reqItem.topic}\n• Reason: ${reqItem.reason}\n\nAdmin can now reopen or reassign your chapter from the portal.`
+        );
+        const adminChat = getPortalSettings().adminTelegramChatId;
+        if (adminChat && adminChat !== chatId) {
+          await sendTelegramMessage(
+            botToken,
+            adminChat,
+            `⚠️ New Chapter Issue Request from ${linkedPortalUser.displayName} (@${linkedPortalUser.username}):\n• Topic: ${reqItem.topic}\n• Reason: ${reqItem.reason}\n\nOpen the Admin Dashboard → Chapter Requests tab to reopen or reassign.`
+          );
+        }
+      }
+      return null;
+    }
+
+    if (cmd === "/share") {
+      const latestArchive = generatedArchives.find(
+        (a) =>
+          (linkedPortalUser && a.createdByUserId === linkedPortalUser.id) ||
+          a.chatId === chatId
+      );
+      if (!latestArchive) {
+        if (sendAck) {
+          await sendTelegramMessage(
+            botToken,
+            chatId,
+            `ℹ️ You haven't generated a completed Excel + ZIP set yet. Upload photos/PDFs for your assigned topic first!`
+          );
+        }
+        return null;
+      }
+      latestArchive.sharedWithAdmin = true;
+      latestArchive.sharedAt = new Date().toISOString();
+      saveArchivesToDisk();
+      const forwarded = await forwardArchiveToAdminTelegram(
+        botToken,
+        latestArchive,
+        linkedPortalUser
+          ? `${linkedPortalUser.displayName} (@${linkedPortalUser.username})`
+          : senderName
+      );
+      if (sendAck) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `✅ Shared "${latestArchive.xlsxFilename}" + "${latestArchive.zipFilename}" with Admin!${
+            forwarded
+              ? "\n📨 Forwarded directly to Admin's Telegram chat AND visible in the Admin Web Portal."
+              : "\n🌐 Visible immediately in the Admin Web Portal (Shared by Team)."
+          }`
+        );
+      }
+      return null;
+    }
+
+    if (cmd === "/start" || cmd === "/help") {
+      if (sendAck) {
+        const assignedInfo =
+          isContributor && linkedPortalUser
+            ? (() => {
+                const list = getActiveAssignedTopicsForUser(linkedPortalUser.id);
+                return list.length > 0
+                  ? list.map((a) => `${a.topic} (${a.targetSetSize} Qs)`).join(", ")
+                  : "None active (waiting for Admin)";
+              })()
+            : currentCfg.topicPinnedByUser
+            ? `${currentCfg.topic} (Pinned)`
+            : "Auto-Detect from image/PDF";
+
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `JEE Main Physics Ingestion & SVG Bot is active!\n👤 ${
+            linkedPortalUser
+              ? `${linkedPortalUser.displayName} (@${linkedPortalUser.username} · ${linkedPortalUser.role.toUpperCase()})`
+              : `${senderName} (Chat ID: ${chatId})`
+          }\n\nSend Physics MCQ photos or PDFs. Every set gets globally unique Question_IDs, matching .xlsx + .zip files, and is automatically shared with Admin!\n\nCurrent Status:\n• Assigned / Active Topic: ${assignedInfo}\n• Active Buffer: ${accCount} / ${adminSetRules.targetSetSize}\n• Next Global Question_ID: ${adminSetRules.nextGlobalStartId}\n\nCommands:\n/mytopics — View your active assigned chapters\n/status — Check progress & next unique Question_ID\n/share — Share your latest .xlsx + .zip with Admin\n/report <reason> — Request Admin fix if a chapter went wrong\n/link <CODE> — Link your portal account${
+            !isContributor
+              ? `\n\nAdmin Commands:\n/setsize 30 | /lockset on|off | /export | /resetset | /topic <name> | /difficulty <mode> | /startid Q041`
+              : ""
+          }`
         );
       }
       return null;
@@ -1825,21 +2218,41 @@ async function ingestTelegramUpdate(
         await sendTelegramMessage(
           botToken,
           chatId,
-          `📊 Set & Sequence Status:\n• Admin Target Set Size: ${
-            adminSetRules.targetSetSize
-          } questions (${
+          `📊 Set & Unique Sequence Status:\n• Target Set Size: ${adminSetRules.targetSetSize} questions (${
             adminSetRules.lockSetSize ? "🔒 Locked" : "🔓 Unlocked"
-          })\n• Active Set Progress: ${ids.length} / ${
-            adminSetRules.targetSetSize
-          } questions${
+          })\n• Active Set Progress: ${ids.length} / ${adminSetRules.targetSetSize} questions${
             ids.length > 0
               ? ` (${ids[0]}–${ids[ids.length - 1]} in ${activeAcc?.topic})`
               : ""
-          }\n• Next Sequential Question_ID: ${
+          }\n• Next Unique Question_ID: ${
             ids.length > 0
               ? getNextSequentialStartId(ids[ids.length - 1])
-              : currentCfg.startId
-          }\n• Archived Sets Generated: ${generatedArchives.length}`
+              : adminSetRules.nextGlobalStartId
+          }`
+        );
+      }
+      return null;
+    }
+
+    // Strict No-Delete / No-Admin-Override Guard for Contributors in Telegram
+    const adminOnlyCommands = new Set([
+      "/setsize",
+      "/lockset",
+      "/resetset",
+      "/clear",
+      "/topic",
+      "/difficulty",
+      "/startid",
+      "/export",
+      "/finish",
+      "/flush",
+    ]);
+    if (isContributor && adminOnlyCommands.has(cmd)) {
+      if (sendAck) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `🔒 Restricted: Contributors cannot delete, reset, change set size, or switch to unassigned topics.\n\nUse /mytopics to view your assigned chapter, or /report <reason> to ask Admin to fix or reopen a chapter.`
         );
       }
       return null;
@@ -1910,6 +2323,7 @@ async function ingestTelegramUpdate(
           topic: activeAcc.topic,
           difficultyMode: activeAcc.difficultyMode,
           usedProvider: activeAcc.usedProvider,
+          portalUser: linkedPortalUser,
         });
       }
       return null;
@@ -1921,7 +2335,7 @@ async function ingestTelegramUpdate(
         await sendTelegramMessage(
           botToken,
           chatId,
-          `🗑️ Cleared active partial set buffer. Next upload will start cleanly at ${currentCfg.startId}.`
+          `🗑️ Cleared active partial set buffer. Next upload will start cleanly at ${adminSetRules.nextGlobalStartId}.`
         );
       }
       return null;
@@ -2121,19 +2535,440 @@ async function pollTelegramUpdatesOnce(): Promise<number> {
   }
 }
 
+type AuthedRequest = express.Request & { authUser?: SafePortalUser };
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.header("authorization") || "";
+  if (!header.toLowerCase().startsWith("bearer ")) return null;
+  return header.slice(7).trim() || null;
+}
+
+function requireAuth(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: "Sign in required." });
+    return;
+  }
+  const user = verifySessionToken(token);
+  if (!user) {
+    res.status(401).json({ error: "Session expired or invalid. Please sign in again." });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireAdmin(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  if (!req.authUser || req.authUser.role !== "admin") {
+    res.status(403).json({
+      error: "Admin permission required. Contributors cannot perform this action.",
+    });
+    return;
+  }
+  next();
+}
+
+async function detectTelegramBotUsername(): Promise<void> {
+  if (!hasTelegramToken()) return;
+  try {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN!.trim();
+    const r = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+    const j = (await r.json()) as {
+      ok?: boolean;
+      result?: { username?: string };
+    };
+    if (r.ok && j.ok && j.result?.username) {
+      detectedBotUsername = j.result.username;
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "50mb" }));
 
-  // Start automatic background Telegram polling loop (runs every 4s whenever TELEGRAM_BOT_TOKEN is configured)
-  setInterval(() => {
-    void pollTelegramUpdatesOnce();
-  }, 4000);
-  void pollTelegramUpdatesOnce();
+  // Portal-only workflow (Gemini / OpenAI): Telegram auto-polling disabled.
+
+  // =========================================================================
+  // AUTHENTICATION & FIRST-RUN ADMIN SETUP ROUTES
+  // =========================================================================
+
+  app.get("/api/auth/status", (_req, res) => {
+    res.json({
+      needsAdminSetup: needsFirstRunAdminSetup(),
+      envAdminPasscodeConfigured: hasEnvAdminPasscode(),
+    });
+  });
+
+  app.post("/api/auth/setup-admin", (req, res) => {
+    try {
+      const { username, displayName, password, telegramChatId } = req.body as {
+        username?: string;
+        displayName?: string;
+        password?: string;
+        telegramChatId?: string;
+      };
+      const adminUser = claimFirstRunAdmin({
+        username: username || "admin",
+        displayName: displayName || "Portal Admin",
+        password: password || "",
+        telegramChatId,
+      });
+      const token = issueSessionToken(adminUser);
+      res.status(201).json({ ok: true, token, user: adminUser });
+    } catch (error: unknown) {
+      const msg = formatCleanApiError(error);
+      res.status(msg.includes("already configured") ? 409 : 400).json({ error: msg });
+    }
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const { username, password } = req.body as {
+      username?: string;
+      password?: string;
+    };
+    const user = authenticateUser(username || "", password || "");
+    if (!user) {
+      res.status(401).json({ error: "Invalid username or password." });
+      return;
+    }
+    const token = issueSessionToken(user);
+    res.json({ ok: true, token, user });
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) revokeSessionToken(token);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const settings = getPortalSettings();
+    const activeAssignments =
+      user.role === "admin"
+        ? listAssignments({ status: "assigned" })
+        : getActiveAssignedTopicsForUser(user.id);
+    const completedAssignments =
+      user.role === "admin"
+        ? listAssignments({ status: "completed" })
+        : listAssignments({ userId: user.id, status: "completed" });
+    const issueRequests =
+      user.role === "admin"
+        ? listIssueRequests()
+        : listIssueRequests({ userId: user.id });
+
+    res.json({
+      user,
+      activeAssignments,
+      completedAssignments,
+      issueRequests,
+      portalSettings: {
+        botUsername: settings.botUsername || detectedBotUsername || "",
+        adminTelegramConfigured: Boolean(settings.adminTelegramChatId),
+        adminTelegramChatId:
+          user.role === "admin" ? settings.adminTelegramChatId : undefined,
+      },
+      adminSetRules,
+    });
+  });
+
+  // =========================================================================
+  // ADMIN TEAM, TOPIC ASSIGNMENT & CHAPTER ISSUE MANAGEMENT ROUTES
+  // =========================================================================
+
+  app.get(
+    "/api/admin/overview",
+    requireAuth,
+    requireAdmin,
+    (_req: AuthedRequest, res) => {
+      const settings = getPortalSettings();
+      res.json({
+        users: listAllUsers(),
+        assignments: listAssignments(),
+        issueRequests: listIssueRequests(),
+        portalSettings: {
+          adminTelegramChatId: settings.adminTelegramChatId,
+          botUsername: settings.botUsername || detectedBotUsername || "",
+        },
+        adminSetRules,
+      });
+    }
+  );
+
+  app.post(
+    "/api/admin/users",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const { username, displayName, password, telegramChatId } = req.body as {
+          username?: string;
+          displayName?: string;
+          password?: string;
+          telegramChatId?: string;
+        };
+        const created = createContributorUser({
+          username: username || "",
+          displayName: displayName || "",
+          password: password || "",
+          telegramChatId,
+        });
+        res.status(201).json({ ok: true, user: created });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.patch(
+    "/api/admin/users/:id",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const { displayName, telegramChatId, password, active } = req.body as {
+          displayName?: string;
+          telegramChatId?: string;
+          password?: string;
+          active?: boolean;
+        };
+        const updated = updateUserDetails(req.params.id, {
+          displayName,
+          telegramChatId,
+          password,
+          active,
+        });
+        res.json({ ok: true, user: updated });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.delete(
+    "/api/admin/users/:id",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        deleteContributorUser(req.params.id);
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/assignments",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const { userId, topic, difficultyMode, languageMode, targetSetSize } =
+          req.body as {
+            userId?: string;
+            topic?: ApprovedTopic;
+            difficultyMode?: DifficultyMode;
+            languageMode?: "en" | "en+hi";
+            targetSetSize?: number;
+          };
+        const assignment = createTopicAssignment({
+          userId: userId || "",
+          topic: topic as ApprovedTopic,
+          difficultyMode: difficultyMode || "Easy",
+          languageMode: languageMode || "en",
+          targetSetSize: targetSetSize || adminSetRules.targetSetSize,
+          assignedBy: req.authUser!.username,
+        });
+
+        res.status(201).json({ ok: true, assignment });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // POST /api/assignments — Contributors can create/assign a chapter to themselves (Admin can assign to any user)
+  app.post("/api/assignments", requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const { userId, topic, difficultyMode, languageMode, targetSetSize } =
+        req.body as {
+          userId?: string;
+          topic?: ApprovedTopic;
+          difficultyMode?: DifficultyMode;
+          languageMode?: "en" | "en+hi";
+          targetSetSize?: number;
+        };
+
+      const targetUserId =
+        user.role === "admin" && userId ? userId : user.id;
+
+      const assignment = createTopicAssignment({
+        userId: targetUserId,
+        topic: topic as ApprovedTopic,
+        difficultyMode: difficultyMode || "Easy",
+        languageMode: languageMode || "en",
+        targetSetSize: Math.max(
+          1,
+          Math.min(200, Math.round(Number(targetSetSize) || adminSetRules.targetSetSize))
+        ),
+        assignedBy: user.username,
+      });
+
+      res.status(201).json({ ok: true, assignment });
+    } catch (error: unknown) {
+      res.status(400).json({ error: formatCleanApiError(error) });
+    }
+  });
+
+  app.post(
+    "/api/admin/assignments/:id/reopen",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const updated = reopenAssignmentByAdmin(req.params.id);
+        res.json({ ok: true, assignment: updated });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.delete(
+    "/api/admin/assignments/:id",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        removeAssignmentByAdmin(req.params.id);
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/issue-requests/:id/resolve",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const { action, newTopic, adminNote } = req.body as {
+          action?: "reopen" | "reassign" | "resolve";
+          newTopic?: ApprovedTopic;
+          adminNote?: string;
+        };
+        const result = resolveIssueRequest({
+          requestId: req.params.id,
+          action: action || "resolve",
+          newTopic,
+          adminNote,
+          adminUsername: req.authUser!.username,
+          defaultTargetSetSize: adminSetRules.targetSetSize,
+        });
+
+        res.json({ ok: true, ...result });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/portal-settings",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const { adminTelegramChatId, botUsername } = req.body as {
+          adminTelegramChatId?: string;
+          botUsername?: string;
+        };
+        const settings = updatePortalSettings({
+          adminTelegramChatId,
+          botUsername,
+        });
+        res.json({
+          ok: true,
+          portalSettings: {
+            adminTelegramChatId: settings.adminTelegramChatId,
+            botUsername: settings.botUsername || detectedBotUsername || "",
+          },
+        });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // =========================================================================
+  // CHAPTER ISSUE REQUEST ROUTES (CONTRIBUTORS + ADMIN)
+  // =========================================================================
+
+  app.get("/api/issue-requests", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const requests =
+      user.role === "admin"
+        ? listIssueRequests()
+        : listIssueRequests({ userId: user.id });
+    res.json({ issueRequests: requests });
+  });
+
+  app.post("/api/issue-requests", requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const { assignmentId, topic, issueType, requestedTopic, reason } =
+        req.body as {
+          assignmentId?: string;
+          topic?: ApprovedTopic;
+          issueType?: IssueType;
+          requestedTopic?: ApprovedTopic;
+          reason?: string;
+        };
+      const created = createIssueRequest({
+        user,
+        assignmentId,
+        topic: topic as ApprovedTopic,
+        issueType: issueType || "wrong_chapter",
+        requestedTopic,
+        reason: reason || "",
+      });
+
+      res.status(201).json({ ok: true, issueRequest: created });
+    } catch (error: unknown) {
+      res.status(400).json({ error: formatCleanApiError(error) });
+    }
+  });
+
+  // =========================================================================
+  // PROVIDER & EXTRACTION ROUTES (AUTHENTICATED + TOPIC-ENFORCED)
+  // =========================================================================
 
   // GET /api/providers — returns boolean readiness flags only (never exposes keys/tokens)
-  app.get("/api/providers", (_req, res) => {
+  app.get("/api/providers", requireAuth, (req: AuthedRequest, res) => {
     const appUrl = (process.env.APP_URL || "").replace(/\/+$/, "");
+    const user = req.authUser!;
+    const visibleInboxCount =
+      user.role === "admin"
+        ? telegramInbox.length
+        : user.telegramChatId
+        ? telegramInbox.filter((i) => i.chatId === user.telegramChatId).length
+        : 0;
     res.json({
       geminiConfigured: hasGeminiKey(),
       openaiConfigured: hasOpenAiKey(),
@@ -2146,76 +2981,123 @@ async function startServer() {
       webhookEndpoint: appUrl
         ? `${appUrl}/api/telegram/webhook`
         : "/api/telegram/webhook",
-      inboxCount: telegramInbox.length,
+      inboxCount: visibleInboxCount,
+      botUsername: getPortalSettings().botUsername || detectedBotUsername || "",
     });
   });
 
   // POST /api/extract-questions
   // Universal PDF/Image(s) & Text -> 21-Column JEE Main Physics MCQs + Standalone SVGs
-  app.post("/api/extract-questions", async (req, res) => {
-    try {
-      const {
-        files,
-        fileBase64,
-        mimeType,
-        rawText,
-        topic,
-        autoDetectTopic = false,
-        difficultyMode,
-        languageMode = "en",
-        startId = "Q001",
-        provider = "auto",
-      } = req.body as {
-        files?: Array<{ base64: string; mimeType: string; name?: string }>;
-        fileBase64?: string;
-        mimeType?: string;
-        rawText?: string;
-        topic: string;
-        autoDetectTopic?: boolean;
-        difficultyMode: string;
-        languageMode?: "en" | "en+hi";
-        startId?: string;
-        provider?: AiProviderChoice;
-      };
+  app.post(
+    "/api/extract-questions",
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.authUser!;
+        const {
+          files,
+          fileBase64,
+          mimeType,
+          rawText,
+          topic,
+          autoDetectTopic = false,
+          difficultyMode,
+          languageMode = "en",
+          startId = "Q001",
+          provider = "auto",
+        } = req.body as {
+          files?: Array<{ base64: string; mimeType: string; name?: string }>;
+          fileBase64?: string;
+          mimeType?: string;
+          rawText?: string;
+          topic: string;
+          autoDetectTopic?: boolean;
+          difficultyMode: string;
+          languageMode?: "en" | "en+hi";
+          startId?: string;
+          provider?: AiProviderChoice;
+        };
 
-      const normalizedFiles: Array<{
-        base64: string;
-        mimeType: string;
-        name?: string;
-      }> = [];
-      if (Array.isArray(files) && files.length > 0) {
-        for (const f of files) {
-          if (f.base64 && f.mimeType && ALLOWED_MIME_TYPES.has(f.mimeType)) {
-            normalizedFiles.push(f);
+        // Strictly lock extraction to the exact chosen chapter (never auto-switch to another chapter)
+        const matchedApprovedTopic = matchApprovedTopicFuzzy(topic);
+        let enforcedTopic: ApprovedTopic = matchedApprovedTopic || "Kinematics";
+        let enforcedAutoDetect = false;
+        let enforcedDifficulty = difficultyMode;
+        let enforcedLanguage = languageMode;
+
+        // Contributors may ONLY extract questions for chapters in their active assigned list
+        if (user.role === "contributor") {
+          const activeList = getActiveAssignedTopicsForUser(user.id);
+          const matchedAssignment = activeList.find(
+            (a) => a.topic === enforcedTopic
+          );
+          if (!matchedAssignment) {
+            res.status(403).json({
+              error:
+                activeList.length === 0
+                  ? "You have no active chapters yet. Create or assign a chapter in your panel above first."
+                  : `You do not have "${enforcedTopic}" in your active chapters. Choose one of your active chapters (${activeList
+                      .map((a) => a.topic)
+                      .join(", ")}) or create/assign "${enforcedTopic}" first.`,
+            });
+            return;
           }
+          enforcedTopic = matchedAssignment.topic;
+          enforcedAutoDetect = false;
+          enforcedDifficulty = matchedAssignment.difficultyMode;
+          enforcedLanguage = matchedAssignment.languageMode;
         }
-      } else if (
-        fileBase64 &&
-        mimeType &&
-        ALLOWED_MIME_TYPES.has(mimeType)
-      ) {
-        normalizedFiles.push({ base64: fileBase64, mimeType });
+
+        const normalizedFiles: Array<{
+          base64: string;
+          mimeType: string;
+          name?: string;
+        }> = [];
+        if (Array.isArray(files) && files.length > 0) {
+          for (const f of files) {
+            if (f.base64 && f.mimeType && ALLOWED_MIME_TYPES.has(f.mimeType)) {
+              normalizedFiles.push(f);
+            }
+          }
+        } else if (
+          fileBase64 &&
+          mimeType &&
+          ALLOWED_MIME_TYPES.has(mimeType)
+        ) {
+          normalizedFiles.push({ base64: fileBase64, mimeType });
+        }
+
+        const result = await runUniversalPhysicsExtraction({
+          files: normalizedFiles,
+          rawText,
+          topic: enforcedTopic,
+          autoDetectTopic: enforcedAutoDetect,
+          difficultyMode: enforcedDifficulty,
+          languageMode: enforcedLanguage,
+          startId,
+          provider,
+        });
+
+        // Strictly override every extracted row's Topic to the chosen chapter
+        const strictlyTaggedQuestions = (result.questions || []).map((q) => ({
+          ...q,
+          Topic: enforcedTopic,
+        }));
+
+        res.json({
+          ...result,
+          detectedTopic: enforcedTopic,
+          questions: strictlyTaggedQuestions,
+          nextGlobalStartId: adminSetRules.nextGlobalStartId,
+        });
+      } catch (error: unknown) {
+        res.status(503).json({ error: formatCleanApiError(error) });
       }
-
-      const result = await runUniversalPhysicsExtraction({
-        files: normalizedFiles,
-        rawText,
-        topic,
-        autoDetectTopic: Boolean(autoDetectTopic) || topic === "Auto-Detect",
-        difficultyMode,
-        languageMode,
-        startId,
-        provider,
-      });
-
-      res.json(result);
-    } catch (error: unknown) {
-      res.status(503).json({ error: formatCleanApiError(error) });
     }
-  });
+  );
 
   // POST /api/generate-svg
-  app.post("/api/generate-svg", async (req, res) => {
+  app.post("/api/generate-svg", requireAuth, async (req: AuthedRequest, res) => {
     try {
       const {
         filename,
@@ -2311,7 +3193,7 @@ Requirements:
   // TELEGRAM BOT EASY UPLOAD & AUTONOMOUS AUTO-REPLY ROUTES
   // =========================================================================
 
-  // POST /api/telegram/webhook — receives real-time PDF/Photo/Text updates from Telegram
+  // POST /api/telegram/webhook — receives real-time PDF/Photo/Text updates from Telegram (verified by webhook secret)
   app.post("/api/telegram/webhook", async (req, res) => {
     try {
       const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -2337,258 +3219,189 @@ Requirements:
     }
   });
 
-  // POST /api/telegram/setup-webhook — switches bot to live polling mode (recommended for AI Studio) or webhook
-  app.post("/api/telegram/setup-webhook", async (_req, res) => {
-    try {
-      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-      if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
-        res.status(400).json({
-          error:
-            "TELEGRAM_BOT_TOKEN is not set. Add your @BotFather token in Settings > Secrets first.",
+  // POST /api/telegram/setup-webhook — Admin only
+  app.post(
+    "/api/telegram/setup-webhook",
+    requireAuth,
+    requireAdmin,
+    async (_req: AuthedRequest, res) => {
+      try {
+        const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+        if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
+          res.status(400).json({
+            error:
+              "TELEGRAM_BOT_TOKEN is not set. Add your @BotFather token in Settings > Secrets first.",
+          });
+          return;
+        }
+
+        await fetch(
+          `https://api.telegram.org/bot${botToken}/deleteWebhook?drop_pending_updates=false`
+        );
+        webhookClearedForPolling = true;
+        const importedCount = await pollTelegramUpdatesOnce();
+
+        res.json({
+          ok: true,
+          webhookUrl: "Autonomous Background Polling (4s interval)",
+          importedCount,
+          message:
+            "Cleared stale webhook and activated 24/7 background polling + auto-reply (.xlsx + .zip).",
         });
-        return;
+      } catch (error: unknown) {
+        res.status(500).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // POST /api/telegram/sync — Authenticated (pulls updates)
+  app.post(
+    "/api/telegram/sync",
+    requireAuth,
+    async (_req: AuthedRequest, res) => {
+      try {
+        const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+        if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
+          res.status(400).json({
+            error:
+              "TELEGRAM_BOT_TOKEN is not set. Add your @BotFather token in Settings > Secrets first.",
+          });
+          return;
+        }
+
+        webhookClearedForPolling = false;
+        const importedCount = await pollTelegramUpdatesOnce();
+
+        res.json({
+          ok: true,
+          importedCount,
+          totalInbox: telegramInbox.length,
+        });
+      } catch (error: unknown) {
+        res.status(500).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // GET /api/telegram/inbox — Admin sees all; Contributors see only their own linked Telegram chat uploads
+  app.get("/api/telegram/inbox", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const filtered =
+      user.role === "admin"
+        ? telegramInbox
+        : user.telegramChatId
+        ? telegramInbox.filter((i) => i.chatId === user.telegramChatId)
+        : [];
+    res.json({
+      items: filtered.map(({ base64: _omit, extractedBundle, ...meta }) => ({
+        ...meta,
+        hasFile: Boolean(_omit),
+        hasExtractedBundle: Boolean(extractedBundle),
+        extractedQuestionCount: extractedBundle?.questions.length || 0,
+        extractedSvgCount: extractedBundle
+          ? Object.keys(extractedBundle.svgs).length
+          : 0,
+        extractedXlsxFilename: extractedBundle?.xlsxFilename || null,
+      })),
+    });
+  });
+
+  // GET /api/telegram/team-access — Admin only
+  app.get(
+    "/api/telegram/team-access",
+    requireAuth,
+    requireAdmin,
+    (_req: AuthedRequest, res) => {
+      const members = Array.from(runtimeAllowedTeam.values());
+      res.json({
+        restrictEnabled: teamRestrictEnabled,
+        members,
+        envString: members.map((m) => m.chatId).join(","),
+      });
+    }
+  );
+
+  // POST /api/telegram/team-access — Admin only
+  app.post(
+    "/api/telegram/team-access",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const { action, chatId, label, restrictEnabled } = req.body as {
+        action?: "add" | "remove" | "set-mode";
+        chatId?: string;
+        label?: string;
+        restrictEnabled?: boolean;
+      };
+
+      if (action === "set-mode" && typeof restrictEnabled === "boolean") {
+        teamRestrictEnabled = restrictEnabled;
+      } else if (action === "add" && chatId) {
+        const cleanedId = String(chatId).trim();
+        if (!/^-?\d+$/.test(cleanedId)) {
+          res.status(400).json({
+            error:
+              "Invalid Telegram Chat ID. Use a numeric ID (e.g. 123456789 for a user or -100123456789 for a team group).",
+          });
+          return;
+        }
+        runtimeAllowedTeam.set(cleanedId, {
+          chatId: cleanedId,
+          label: (label || "Team Member").trim(),
+          addedAt: new Date().toISOString(),
+          source: "studio",
+        });
+      } else if (action === "remove" && chatId) {
+        runtimeAllowedTeam.delete(String(chatId).trim());
       }
 
-      // Clear any external webhook so background getUpdates polling works without hitting the Cloud Run proxy block
-      await fetch(
-        `https://api.telegram.org/bot${botToken}/deleteWebhook?drop_pending_updates=false`
-      );
-      webhookClearedForPolling = true;
-      const importedCount = await pollTelegramUpdatesOnce();
-
+      const members = Array.from(runtimeAllowedTeam.values());
       res.json({
         ok: true,
-        webhookUrl: "Autonomous Background Polling (4s interval)",
-        importedCount,
-        message:
-          "Cleared stale webhook and activated 24/7 background polling + auto-reply (.xlsx + images.zip).",
+        restrictEnabled: teamRestrictEnabled,
+        members,
+        envString: members.map((m) => m.chatId).join(","),
       });
-    } catch (error: unknown) {
-      res.status(500).json({ error: formatCleanApiError(error) });
     }
-  });
+  );
 
-  // POST /api/telegram/sync — pulls latest messages immediately via getUpdates
-  app.post("/api/telegram/sync", async (_req, res) => {
-    try {
-      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-      if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
-        res.status(400).json({
-          error:
-            "TELEGRAM_BOT_TOKEN is not set. Add your @BotFather token in Settings > Secrets first.",
-        });
-        return;
-      }
-
-      webhookClearedForPolling = false;
-      const importedCount = await pollTelegramUpdatesOnce();
-
-      res.json({
-        ok: true,
-        importedCount,
-        totalInbox: telegramInbox.length,
-      });
-    } catch (error: unknown) {
-      res.status(500).json({ error: formatCleanApiError(error) });
-    }
-  });
-
-  // GET /api/telegram/inbox — lists metadata for queued Telegram uploads
-  app.get("/api/telegram/inbox", (_req, res) => {
-    res.json({
-      items: telegramInbox.map(
-        ({ base64: _omit, extractedBundle, ...meta }) => ({
-          ...meta,
-          hasFile: Boolean(_omit),
-          hasExtractedBundle: Boolean(extractedBundle),
-          extractedQuestionCount: extractedBundle?.questions.length || 0,
-          extractedSvgCount: extractedBundle
-            ? Object.keys(extractedBundle.svgs).length
-            : 0,
-          extractedXlsxFilename: extractedBundle?.xlsxFilename || null,
-        })
-      ),
-    });
-  });
-
-  // GET /api/telegram/team-access — returns current team access mode and authorized Chat IDs
-  app.get("/api/telegram/team-access", (_req, res) => {
-    const members = Array.from(runtimeAllowedTeam.values());
-    res.json({
-      restrictEnabled: teamRestrictEnabled,
-      members,
-      envString: members.map((m) => m.chatId).join(","),
-    });
-  });
-
-  // POST /api/telegram/team-access — toggles open/allowlist mode or adds/removes team member Chat IDs
-  app.post("/api/telegram/team-access", (req, res) => {
-    const { action, chatId, label, restrictEnabled } = req.body as {
-      action?: "add" | "remove" | "set-mode";
-      chatId?: string;
-      label?: string;
-      restrictEnabled?: boolean;
-    };
-
-    if (action === "set-mode" && typeof restrictEnabled === "boolean") {
-      teamRestrictEnabled = restrictEnabled;
-    } else if (action === "add" && chatId) {
-      const cleanedId = String(chatId).trim();
-      if (!/^-?\d+$/.test(cleanedId)) {
-        res.status(400).json({
-          error:
-            "Invalid Telegram Chat ID. Use a numeric ID (e.g. 123456789 for a user or -100123456789 for a team group).",
-        });
-        return;
-      }
-      runtimeAllowedTeam.set(cleanedId, {
-        chatId: cleanedId,
-        label: (label || "Team Member").trim(),
-        addedAt: new Date().toISOString(),
-        source: "studio",
-      });
-    } else if (action === "remove" && chatId) {
-      runtimeAllowedTeam.delete(String(chatId).trim());
-    }
-
-    const members = Array.from(runtimeAllowedTeam.values());
-    res.json({
-      ok: true,
-      restrictEnabled: teamRestrictEnabled,
-      members,
-      envString: members.map((m) => m.chatId).join(","),
-    });
-  });
-
-  // GET /api/telegram/inbox/:id — fetches full payload (including base64 & pre-extracted bundle)
-  app.get("/api/telegram/inbox/:id", (req, res) => {
+  // GET /api/telegram/inbox/:id — Authenticated + ownership check
+  app.get("/api/telegram/inbox/:id", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
     const item = telegramInbox.find((x) => x.id === req.params.id);
     if (!item) {
       res.status(404).json({ error: "Telegram upload item not found." });
       return;
     }
+    if (user.role !== "admin" && item.chatId !== user.telegramChatId) {
+      res.status(403).json({ error: "Access denied to another user's upload." });
+      return;
+    }
     res.json({ item });
   });
 
-  // DELETE /api/telegram/inbox/:id — clears an item from inbox
-  app.delete("/api/telegram/inbox/:id", (req, res) => {
-    const idx = telegramInbox.findIndex((x) => x.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: "Telegram upload item not found." });
-      return;
+  // DELETE /api/telegram/inbox/:id — ADMIN ONLY (Contributors cannot delete!)
+  app.delete(
+    "/api/telegram/inbox/:id",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const idx = telegramInbox.findIndex((x) => x.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: "Telegram upload item not found." });
+        return;
+      }
+      telegramInbox.splice(idx, 1);
+      res.json({ ok: true });
     }
-    telegramInbox.splice(idx, 1);
-    res.json({ ok: true });
-  });
+  );
 
-  // GET /api/admin-rules — returns Admin Set Rules, active chat accumulators, and Generated Archives summary
-  app.get("/api/admin-rules", (_req, res) => {
-    const accumulators = Array.from(chatAccumulators.values()).map((acc) => {
-      const ids = getUniqueQuestionIds(acc.questions);
-      return {
-        chatId: acc.chatId,
-        topic: acc.topic,
-        difficultyMode: acc.difficultyMode,
-        setStartId: acc.setStartId,
-        lastCollectedId: ids[ids.length - 1] || acc.setStartId,
-        collectedCount: ids.length,
-        targetSetSize: adminSetRules.targetSetSize,
-        remainingNeeded: Math.max(0, adminSetRules.targetSetSize - ids.length),
-        svgCount: Object.keys(acc.svgs).length,
-        uploadCount: acc.uploadCount,
-        updatedAt: acc.updatedAt,
-      };
-    });
-
-    res.json({
-      adminSetRules,
-      accumulators,
-      archives: generatedArchives.map(
-        ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
-          meta
-      ),
-    });
-  });
-
-  // POST /api/admin-rules — updates Admin Set Rules (targetSetSize e.g. 20/30, lockSetSize, nextGlobalStartId) or flushes/clears accumulator
-  app.post("/api/admin-rules", async (req, res) => {
-    try {
-      const {
-        targetSetSize,
-        lockSetSize,
-        nextGlobalStartId,
-        action,
-        chatId,
-      } = req.body as {
-        targetSetSize?: number;
-        lockSetSize?: boolean;
-        nextGlobalStartId?: string;
-        action?: "flush-accumulator" | "clear-accumulator";
-        chatId?: string;
-      };
-
-      if (
-        typeof targetSetSize === "number" &&
-        !isNaN(targetSetSize) &&
-        targetSetSize >= 1 &&
-        targetSetSize <= 200
-      ) {
-        adminSetRules.targetSetSize = Math.round(targetSetSize);
-      }
-
-      if (typeof lockSetSize === "boolean") {
-        adminSetRules.lockSetSize = lockSetSize;
-      }
-
-      if (
-        typeof nextGlobalStartId === "string" &&
-        /^[A-Za-z]\d{2,4}$/.test(nextGlobalStartId.trim())
-      ) {
-        adminSetRules.nextGlobalStartId = nextGlobalStartId
-          .trim()
-          .toUpperCase();
-        for (const [cid, cfg] of chatConfigs.entries()) {
-          chatConfigs.set(cid, {
-            ...cfg,
-            startId: adminSetRules.nextGlobalStartId,
-          });
-        }
-      }
-
-      if (action === "clear-accumulator" && chatId) {
-        chatAccumulators.delete(String(chatId).trim());
-      } else if (action === "flush-accumulator" && chatId) {
-        const acc = chatAccumulators.get(String(chatId).trim());
-        if (acc && acc.questions.length > 0) {
-          chatAccumulators.delete(String(chatId).trim());
-          const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-          if (botToken && botToken !== "MY_TELEGRAM_BOT_TOKEN") {
-            await finalizeAndSendTelegramBundle({
-              botToken,
-              chatId: acc.chatId,
-              senderName: `Chat ${acc.chatId}`,
-              questions: acc.questions,
-              svgs: acc.svgs,
-              topic: acc.topic,
-              difficultyMode: acc.difficultyMode,
-              usedProvider: acc.usedProvider,
-            });
-          } else {
-            await createAndStoreArchiveBundle({
-              questions: acc.questions,
-              svgs: acc.svgs,
-              topic: acc.topic,
-              difficultyMode: acc.difficultyMode,
-              source: "telegram",
-              chatId: acc.chatId,
-            });
-          }
-        }
-      }
-
-      saveArchivesToDisk();
-
-      const accumulators = Array.from(chatAccumulators.values()).map((acc) => {
+  // GET /api/admin-rules — returns rules, permitted accumulators, and permitted archives
+  app.get("/api/admin-rules", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const visibleAccumulators = Array.from(chatAccumulators.values())
+      .filter((acc) => user.role === "admin" || acc.chatId === user.telegramChatId)
+      .map((acc) => {
         const ids = getUniqueQuestionIds(acc.questions);
         return {
           chatId: acc.chatId,
@@ -2598,37 +3411,162 @@ Requirements:
           lastCollectedId: ids[ids.length - 1] || acc.setStartId,
           collectedCount: ids.length,
           targetSetSize: adminSetRules.targetSetSize,
-          remainingNeeded: Math.max(
-            0,
-            adminSetRules.targetSetSize - ids.length
-          ),
+          remainingNeeded: Math.max(0, adminSetRules.targetSetSize - ids.length),
           svgCount: Object.keys(acc.svgs).length,
           uploadCount: acc.uploadCount,
           updatedAt: acc.updatedAt,
         };
       });
 
-      res.json({
-        ok: true,
-        adminSetRules,
-        accumulators,
-        archives: generatedArchives.map(
-          ({
-            xlsxBase64: _x,
-            zipBase64: _z,
-            questions: _q,
-            svgs: _s,
-            ...meta
-          }) => meta
-        ),
-      });
-    } catch (error: unknown) {
-      res.status(500).json({ error: formatCleanApiError(error) });
-    }
+    const visibleArchives = generatedArchives
+      .filter(
+        (a) =>
+          user.role === "admin" ||
+          a.createdByUserId === user.id ||
+          (user.telegramChatId && a.chatId === user.telegramChatId)
+      )
+      .map(
+        ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
+          meta
+      );
+
+    res.json({
+      adminSetRules,
+      accumulators: visibleAccumulators,
+      archives: visibleArchives,
+    });
   });
 
-  // GET /api/archives — lists all archived .xlsx + .zip pairs (both files share identical base filename)
-  app.get("/api/archives", (_req, res) => {
+  // POST /api/admin-rules — ADMIN ONLY
+  app.post(
+    "/api/admin-rules",
+    requireAuth,
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      try {
+        const {
+          targetSetSize,
+          lockSetSize,
+          nextGlobalStartId,
+          action,
+          chatId,
+        } = req.body as {
+          targetSetSize?: number;
+          lockSetSize?: boolean;
+          nextGlobalStartId?: string;
+          action?: "flush-accumulator" | "clear-accumulator";
+          chatId?: string;
+        };
+
+        if (
+          typeof targetSetSize === "number" &&
+          !isNaN(targetSetSize) &&
+          targetSetSize >= 1 &&
+          targetSetSize <= 200
+        ) {
+          adminSetRules.targetSetSize = Math.round(targetSetSize);
+        }
+
+        if (typeof lockSetSize === "boolean") {
+          adminSetRules.lockSetSize = lockSetSize;
+        }
+
+        if (
+          typeof nextGlobalStartId === "string" &&
+          /^[A-Za-z]\d{2,4}$/.test(nextGlobalStartId.trim())
+        ) {
+          adminSetRules.nextGlobalStartId = nextGlobalStartId
+            .trim()
+            .toUpperCase();
+          for (const [cid, cfg] of chatConfigs.entries()) {
+            chatConfigs.set(cid, {
+              ...cfg,
+              startId: adminSetRules.nextGlobalStartId,
+            });
+          }
+        }
+
+        if (action === "clear-accumulator" && chatId) {
+          chatAccumulators.delete(String(chatId).trim());
+        } else if (action === "flush-accumulator" && chatId) {
+          const acc = chatAccumulators.get(String(chatId).trim());
+          if (acc && acc.questions.length > 0) {
+            chatAccumulators.delete(String(chatId).trim());
+            const linkedUser = getUserByTelegramChatId(acc.chatId);
+            const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+            if (botToken && botToken !== "MY_TELEGRAM_BOT_TOKEN") {
+              await finalizeAndSendTelegramBundle({
+                botToken,
+                chatId: acc.chatId,
+                senderName: linkedUser?.displayName || `Chat ${acc.chatId}`,
+                questions: acc.questions,
+                svgs: acc.svgs,
+                topic: acc.topic,
+                difficultyMode: acc.difficultyMode,
+                usedProvider: acc.usedProvider,
+                portalUser: linkedUser,
+              });
+            } else {
+              await createAndStoreArchiveBundle({
+                questions: acc.questions,
+                svgs: acc.svgs,
+                topic: acc.topic,
+                difficultyMode: acc.difficultyMode,
+                source: "telegram",
+                chatId: acc.chatId,
+                createdByUserId: linkedUser?.id,
+                createdByUsername: linkedUser?.username,
+                createdByName: linkedUser?.displayName,
+                sharedWithAdmin: true,
+              });
+            }
+          }
+        }
+
+        saveArchivesToDisk();
+
+        const accumulators = Array.from(chatAccumulators.values()).map((acc) => {
+          const ids = getUniqueQuestionIds(acc.questions);
+          return {
+            chatId: acc.chatId,
+            topic: acc.topic,
+            difficultyMode: acc.difficultyMode,
+            setStartId: acc.setStartId,
+            lastCollectedId: ids[ids.length - 1] || acc.setStartId,
+            collectedCount: ids.length,
+            targetSetSize: adminSetRules.targetSetSize,
+            remainingNeeded: Math.max(
+              0,
+              adminSetRules.targetSetSize - ids.length
+            ),
+            svgCount: Object.keys(acc.svgs).length,
+            uploadCount: acc.uploadCount,
+            updatedAt: acc.updatedAt,
+          };
+        });
+
+        res.json({
+          ok: true,
+          adminSetRules,
+          accumulators,
+          archives: generatedArchives.map(
+            ({
+              xlsxBase64: _x,
+              zipBase64: _z,
+              questions: _q,
+              svgs: _s,
+              ...meta
+            }) => meta
+          ),
+        });
+      } catch (error: unknown) {
+        res.status(500).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // GET /api/archives — All authenticated team members (Contributors & Admin) can view & download every generated file (Delete remains Admin-only)
+  app.get("/api/archives", requireAuth, (_req: AuthedRequest, res) => {
     res.json({
       adminSetRules,
       archives: generatedArchives.map(
@@ -2638,8 +3576,8 @@ Requirements:
     });
   });
 
-  // GET /api/archives/:id — returns full archive payload (questions, svgs, xlsxBase64, zipBase64)
-  app.get("/api/archives/:id", (req, res) => {
+  // GET /api/archives/:id — All authenticated team members can download any generated archive file (.xlsx / .zip)
+  app.get("/api/archives/:id", requireAuth, (req: AuthedRequest, res) => {
     const archive = generatedArchives.find((a) => a.id === req.params.id);
     if (!archive) {
       res.status(404).json({ error: "Generated archive bundle not found." });
@@ -2648,30 +3586,109 @@ Requirements:
     res.json({ archive });
   });
 
-  // POST /api/archives/save — archives a generated set from Web Studio and advances continuous Start Question_ID
-  app.post("/api/archives/save", async (req, res) => {
+  // POST /api/archives/save — STRICT fixed assigned question count + STRICT chosen chapter + unique Question_IDs + auto-remove completed chapter
+  app.post("/api/archives/save", requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { questions, svgs, topic, difficultyMode } = req.body as {
+      const user = req.authUser!;
+      const {
+        questions,
+        svgs,
+        topic,
+        difficultyMode,
+        assignmentId,
+        shareWithAdmin = true,
+      } = req.body as {
         questions: QuestionRow[];
         svgs: Record<string, string>;
         topic: ApprovedTopic;
         difficultyMode: DifficultyMode;
+        assignmentId?: string;
+        shareWithAdmin?: boolean;
       };
 
       if (!Array.isArray(questions) || questions.length === 0) {
         res
           .status(400)
-          .json({ error: "Cannot archive an empty question set." });
+          .json({ error: "Cannot generate files from an empty question set." });
         return;
       }
 
-      const { archive, nextStartId } = await createAndStoreArchiveBundle({
-        questions,
-        svgs: svgs || {},
-        topic: matchApprovedTopicFuzzy(topic) || "Kinematics",
-        difficultyMode: difficultyMode || "Easy",
-        source: "studio",
-      });
+      let resolvedTopic = matchApprovedTopicFuzzy(topic) || "Kinematics";
+      let matchedAssignmentId = assignmentId;
+      let requiredTargetCount = adminSetRules.lockSetSize
+        ? adminSetRules.targetSetSize
+        : 0;
+
+      if (user.role === "contributor") {
+        const activeList = getActiveAssignedTopicsForUser(user.id);
+        const match =
+          (assignmentId && activeList.find((a) => a.id === assignmentId)) ||
+          activeList.find((a) => a.topic === resolvedTopic);
+        if (!match) {
+          res.status(403).json({
+            error: `Chapter "${resolvedTopic}" is not currently in your active chapters (or was already completed and removed).`,
+          });
+          return;
+        }
+        matchedAssignmentId = match.id;
+        resolvedTopic = match.topic;
+        requiredTargetCount = match.targetSetSize;
+      }
+
+      // Count unique Question_IDs and STRICTLY block partial generation when below requiredTargetCount
+      const orderedUniqueIds: string[] = [];
+      for (const q of questions) {
+        if (q.Question_ID && !orderedUniqueIds.includes(q.Question_ID)) {
+          orderedUniqueIds.push(q.Question_ID);
+        }
+      }
+
+      if (requiredTargetCount > 0 && orderedUniqueIds.length < requiredTargetCount) {
+        const remaining = requiredTargetCount - orderedUniqueIds.length;
+        res.status(400).json({
+          error: `Cannot generate Excel & ZIP yet: only ${orderedUniqueIds.length} of ${requiredTargetCount} assigned questions collected for "${resolvedTopic}". Please upload ${remaining} more question(s) first.`,
+        });
+        return;
+      }
+
+      // If more than requiredTargetCount were uploaded, strictly package ONLY the exact fixed count
+      let finalQuestions = questions;
+      let finalSvgs = svgs || {};
+      if (requiredTargetCount > 0 && orderedUniqueIds.length > requiredTargetCount) {
+        const allowedIds = new Set(orderedUniqueIds.slice(0, requiredTargetCount));
+        finalQuestions = questions.filter((q) => allowedIds.has(q.Question_ID));
+        const trimmedSvgs: Record<string, string> = {};
+        for (const [k, xml] of Object.entries(finalSvgs)) {
+          if (
+            Array.from(allowedIds).some((qid) =>
+              k.toUpperCase().startsWith(qid.toUpperCase())
+            )
+          ) {
+            trimmedSvgs[k] = xml;
+          }
+        }
+        finalSvgs = trimmedSvgs;
+      }
+
+      // Strictly lock every question row's Topic to the chosen chapter
+      finalQuestions = finalQuestions.map((q) => ({
+        ...q,
+        Topic: resolvedTopic,
+      }));
+
+      const { archive, nextStartId, completedAssignment } =
+        await createAndStoreArchiveBundle({
+          questions: finalQuestions,
+          svgs: finalSvgs,
+          topic: resolvedTopic,
+          difficultyMode: difficultyMode || "Easy",
+          source: "studio",
+          createdByUserId: user.id,
+          createdByUsername: user.username,
+          createdByName: user.displayName,
+          assignmentId: matchedAssignmentId,
+          sharedWithAdmin: Boolean(shareWithAdmin),
+        });
 
       res.json({
         ok: true,
@@ -2688,8 +3705,17 @@ Requirements:
           svgCount: archive.svgCount,
           createdAt: archive.createdAt,
           source: archive.source,
+          createdByUserId: archive.createdByUserId,
+          createdByUsername: archive.createdByUsername,
+          createdByName: archive.createdByName,
+          sharedWithAdmin: archive.sharedWithAdmin,
+          sharedAt: archive.sharedAt,
+          xlsxBase64: archive.xlsxBase64,
+          zipBase64: archive.zipBase64,
         },
         nextStartId,
+        completedAssignment,
+        forwardedToAdminTelegram: false,
         adminSetRules,
       });
     } catch (error: unknown) {
@@ -2697,92 +3723,158 @@ Requirements:
     }
   });
 
-  // DELETE /api/archives/:id — deletes a generated archive entry
-  app.delete("/api/archives/:id", (req, res) => {
-    const idx = generatedArchives.findIndex((a) => a.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: "Archive entry not found." });
-      return;
-    }
-    generatedArchives.splice(idx, 1);
-    saveArchivesToDisk();
-    res.json({ ok: true });
-  });
+  // POST /api/archives/:id/share — mark generated .xlsx + .zip bundle shared with Admin in Portal Archive
+  app.post(
+    "/api/archives/:id/share",
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const archive = generatedArchives.find((a) => a.id === req.params.id);
+        if (!archive) {
+          res.status(404).json({ error: "Archive bundle not found." });
+          return;
+        }
+        archive.sharedWithAdmin = true;
+        archive.sharedAt = new Date().toISOString();
+        saveArchivesToDisk();
 
-  // POST /api/telegram/send-bundle — pushes generated <BaseName>.xlsx and matching <BaseName>.zip back to Telegram chat
-  app.post("/api/telegram/send-bundle", async (req, res) => {
-    try {
-      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-      if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
-        res.status(400).json({
-          error: "TELEGRAM_BOT_TOKEN is not set in Settings > Secrets.",
+        res.json({
+          ok: true,
+          sharedAt: archive.sharedAt,
+          forwardedToAdminTelegram: false,
         });
+      } catch (error: unknown) {
+        res.status(500).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // DELETE /api/archives/:id — ADMIN ONLY (Contributors CANNOT delete archives!)
+  app.delete(
+    "/api/archives/:id",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const idx = generatedArchives.findIndex((a) => a.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: "Archive entry not found." });
         return;
       }
+      generatedArchives.splice(idx, 1);
+      saveArchivesToDisk();
+      res.json({ ok: true });
+    }
+  );
 
-      const {
-        chatId,
-        xlsxFilename,
-        zipFilename,
-        xlsxBase64,
-        zipBase64,
-        summaryText,
-      } = req.body as {
-        chatId: string;
-        xlsxFilename: string;
-        zipFilename?: string;
-        xlsxBase64: string;
-        zipBase64?: string;
-        summaryText?: string;
-      };
+  // POST /api/telegram/send-bundle — pushes generated <BaseName>.xlsx and matching <BaseName>.zip to Telegram
+  app.post(
+    "/api/telegram/send-bundle",
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = req.authUser!;
+        const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+        if (!botToken || botToken === "MY_TELEGRAM_BOT_TOKEN") {
+          res.status(400).json({
+            error: "TELEGRAM_BOT_TOKEN is not set in Settings > Secrets.",
+          });
+          return;
+        }
 
-      if (!chatId || !/^-?\d+$/.test(String(chatId).trim())) {
-        res
-          .status(400)
-          .json({ error: "Valid numeric Telegram chatId required." });
-        return;
-      }
-      if (!isAllowedTelegramChat(String(chatId).trim())) {
-        res.status(403).json({ error: "Chat ID not permitted by allowlist." });
-        return;
-      }
-      if (!xlsxFilename || !xlsxBase64) {
-        res.status(400).json({ error: "Missing workbook file payload." });
-        return;
-      }
+        const {
+          chatId,
+          target,
+          xlsxFilename,
+          zipFilename,
+          xlsxBase64,
+          zipBase64,
+          summaryText,
+        } = req.body as {
+          chatId?: string;
+          target?: "admin" | "self";
+          xlsxFilename: string;
+          zipFilename?: string;
+          xlsxBase64: string;
+          zipBase64?: string;
+          summaryText?: string;
+        };
 
-      const safeXlsxName = path
-        .basename(xlsxFilename)
-        .replace(/[^a-zA-Z0-9_.-]/g, "_");
-      const matchingZipName = zipFilename
-        ? path.basename(zipFilename).replace(/[^a-zA-Z0-9_.-]/g, "_")
-        : safeXlsxName.replace(/\.xlsx$/i, ".zip");
+        let resolvedChatId = String(chatId || "").trim();
+        if (target === "admin") {
+          resolvedChatId = getPortalSettings().adminTelegramChatId?.trim() || "";
+          if (!resolvedChatId) {
+            res.status(400).json({
+              error:
+                "Admin has not configured their Telegram Chat ID yet. Your set is already shared in the Admin Web Portal!",
+            });
+            return;
+          }
+        } else if (user.role === "contributor") {
+          // Contributors can only send to their own linked Telegram or to Admin
+          resolvedChatId = user.telegramChatId || "";
+          if (!resolvedChatId) {
+            res.status(400).json({
+              error:
+                "Link your Telegram account first using /link <YOUR_CODE> in Telegram.",
+            });
+            return;
+          }
+        }
 
-      await sendTelegramDocumentBuffer(
-        botToken,
-        String(chatId).trim(),
-        safeXlsxName,
-        Buffer.from(xlsxBase64, "base64"),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        summaryText || `Generated ${safeXlsxName}`
-      );
+        if (!resolvedChatId || !/^-?\d+$/.test(resolvedChatId)) {
+          res
+            .status(400)
+            .json({ error: "Valid numeric Telegram chatId required." });
+          return;
+        }
+        if (
+          user.role === "admin" &&
+          target !== "admin" &&
+          !isAllowedTelegramChat(resolvedChatId)
+        ) {
+          res
+            .status(403)
+            .json({ error: "Chat ID not permitted by allowlist." });
+          return;
+        }
+        if (!xlsxFilename || !xlsxBase64) {
+          res.status(400).json({ error: "Missing workbook file payload." });
+          return;
+        }
 
-      if (zipBase64) {
+        const safeXlsxName = path
+          .basename(xlsxFilename)
+          .replace(/[^a-zA-Z0-9_.-]/g, "_");
+        const matchingZipName = zipFilename
+          ? path.basename(zipFilename).replace(/[^a-zA-Z0-9_.-]/g, "_")
+          : safeXlsxName.replace(/\.xlsx$/i, ".zip");
+
         await sendTelegramDocumentBuffer(
           botToken,
-          String(chatId).trim(),
-          matchingZipName,
-          Buffer.from(zipBase64, "base64"),
-          "application/zip",
-          `Matching diagram bundle (${matchingZipName})`
+          resolvedChatId,
+          safeXlsxName,
+          Buffer.from(xlsxBase64, "base64"),
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          summaryText || `Generated ${safeXlsxName}`
         );
-      }
 
-      res.json({ ok: true });
-    } catch (error: unknown) {
-      res.status(500).json({ error: formatCleanApiError(error) });
+        if (zipBase64) {
+          await sendTelegramDocumentBuffer(
+            botToken,
+            resolvedChatId,
+            matchingZipName,
+            Buffer.from(zipBase64, "base64"),
+            "application/zip",
+            `Matching diagram bundle (${matchingZipName})`
+          );
+        }
+
+        res.json({ ok: true });
+      } catch (error: unknown) {
+        res.status(500).json({ error: formatCleanApiError(error) });
+      }
     }
-  });
+  );
 
   const isProd = process.env.NODE_ENV === "production";
   if (!isProd) {
