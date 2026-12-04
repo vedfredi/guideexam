@@ -3,11 +3,14 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Copy,
   Download,
   FileSpreadsheet,
+  FileText,
   FileUp,
   FolderArchive,
+  ImagePlus,
   Lock,
   LogOut,
   Plus,
@@ -17,6 +20,7 @@ import {
   Shield,
   Trash2,
   Unlock,
+  X,
 } from "lucide-react";
 import {
   APPROVED_TOPICS,
@@ -50,6 +54,8 @@ import {
   validateDataset,
 } from "./utils/exportUtils";
 import {
+  ActivityLogAction,
+  ActivityLogEntry,
   ChapterIssueRequest,
   PortalSettingsInfo,
   SafePortalUser,
@@ -240,7 +246,12 @@ export default function App() {
   const [adminAssignments, setAdminAssignments] = useState<TopicAssignment[]>(
     []
   );
+  const [adminActivityLogs, setAdminActivityLogs] = useState<
+    ActivityLogEntry[]
+  >([]);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState<boolean>(false);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
 
   const isAdmin = currentUser?.role === "admin";
   const isContributor = currentUser?.role === "contributor";
@@ -429,6 +440,7 @@ export default function App() {
             setAdminUsers(admData.users || []);
             setAdminAssignments(admData.assignments || []);
             setIssueRequests(admData.issueRequests || []);
+            setAdminActivityLogs(admData.activityLogs || []);
             if (admData.portalSettings) {
               setPortalSettings({
                 botUsername: admData.portalSettings.botUsername || "",
@@ -536,6 +548,7 @@ export default function App() {
     setActiveAssignments([]);
     setCompletedAssignments([]);
     setIssueRequests([]);
+    setAdminActivityLogs([]);
     setGeneratedArchives([]);
     setTelegramItems([]);
   };
@@ -770,38 +783,218 @@ export default function App() {
     });
   }, [questions, difficultyFilter, searchQuery]);
 
+  const logClientActivity = useCallback(
+    (payload: {
+      action: ActivityLogAction;
+      summary: string;
+      chapter?: string;
+      details?: string;
+    }) => {
+      if (!authToken) return;
+      void authFetch("/api/activity/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).catch(() => {
+        // non-blocking audit log
+      });
+    },
+    [authToken, authFetch]
+  );
+
+  const appendFilesToQueue = useCallback(
+    async (rawFiles: File[], source: "upload" | "paste" | "drop") => {
+      const supportedFiles = rawFiles.filter((file) => {
+        const type = (file.type || "").toLowerCase();
+        const nameLower = (file.name || "").toLowerCase();
+        return (
+          type.startsWith("image/") ||
+          type === "application/pdf" ||
+          nameLower.endsWith(".pdf") ||
+          /\.(png|jpe?g|webp|gif)$/i.test(nameLower)
+        );
+      });
+
+      if (supportedFiles.length === 0) {
+        setExtractError(
+          "Only image files (PNG, JPG, WebP, GIF) and PDFs are supported."
+        );
+        return;
+      }
+
+      const timestamp = new Date()
+        .toTimeString()
+        .slice(0, 8)
+        .replace(/:/g, "");
+
+      const readPromises = supportedFiles.map(
+        (file, idx) =>
+          new Promise<UploadedSourceFile>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const result = String(reader.result || "");
+              const base64Clean = result.includes(",")
+                ? result.split(",")[1]
+                : result;
+              const resolvedMime =
+                file.type ||
+                (file.name.toLowerCase().endsWith(".pdf")
+                  ? "application/pdf"
+                  : "image/png");
+              const ext =
+                resolvedMime === "application/pdf"
+                  ? "pdf"
+                  : resolvedMime.split("/")[1]?.replace("jpeg", "jpg") || "png";
+              const fallbackName =
+                source === "paste"
+                  ? `pasted_image_${timestamp}_${idx + 1}.${ext}`
+                  : `uploaded_${timestamp}_${idx + 1}.${ext}`;
+              const cleanName =
+                file.name && file.name !== "image.png" && file.name !== "blob"
+                  ? file.name
+                  : fallbackName;
+
+              resolve({
+                name: cleanName,
+                mimeType: resolvedMime,
+                base64: base64Clean,
+              });
+            };
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          })
+      );
+
+      const loaded = await Promise.all(readPromises);
+      setExtractError(null);
+      setUploadedFiles((prev) => [...prev, ...loaded]);
+
+      const noticeMsg =
+        source === "paste"
+          ? `Pasted ${loaded.length} image${loaded.length > 1 ? "s" : ""} directly from clipboard (${loaded
+              .map((f) => f.name)
+              .join(", ")}) — ready to extract!`
+          : source === "drop"
+          ? `Added ${loaded.length} dropped file${loaded.length > 1 ? "s" : ""} to queue.`
+          : `Queued ${loaded.length} file${loaded.length > 1 ? "s" : ""} for extraction.`;
+      setPasteNotice(noticeMsg);
+      setTimeout(() => {
+        setPasteNotice((prev) => (prev === noticeMsg ? null : prev));
+      }, 4500);
+
+      logClientActivity({
+        action: source === "paste" ? "file_pasted" : "file_uploaded",
+        chapter: topic,
+        summary:
+          source === "paste"
+            ? `Pasted ${loaded.length} image(s) from clipboard`
+            : `Queued ${loaded.length} file(s) via ${source}`,
+        details: loaded
+          .map((f) => f.name)
+          .slice(0, 5)
+          .join(", "),
+      });
+    },
+    [logClientActivity, topic]
+  );
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
-
-    const readPromises = Array.from(fileList).map(
-      (file) =>
-        new Promise<UploadedSourceFile>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const result = String(reader.result || "");
-            const base64Clean = result.includes(",")
-              ? result.split(",")[1]
-              : result;
-            resolve({
-              name: file.name,
-              mimeType: file.type || "application/pdf",
-              base64: base64Clean,
-            });
-          };
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        })
-    );
-
-    const loaded = await Promise.all(readPromises);
-    setUploadedFiles((prev) => [...prev, ...loaded]);
+    await appendFilesToQueue(Array.from(fileList), "upload");
     e.target.value = "";
   };
 
+  const handleClipboardPasteEvent = useCallback(
+    (items: DataTransferItemList | null | undefined): boolean => {
+      if (!items || items.length === 0) return false;
+      if (isContributor && activeAssignments.length === 0) return false;
+      const imageOrPdfFiles: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (
+          item.kind === "file" &&
+          (item.type.startsWith("image/") || item.type === "application/pdf")
+        ) {
+          const f = item.getAsFile();
+          if (f) imageOrPdfFiles.push(f);
+        }
+      }
+      if (imageOrPdfFiles.length === 0) return false;
+      void appendFilesToQueue(imageOrPdfFiles, "paste");
+      return true;
+    },
+    [appendFilesToQueue, isContributor, activeAssignments.length]
+  );
+
+  const handlePasteFromClipboardButton = async () => {
+    if (isContributor && activeAssignments.length === 0) return;
+    setExtractError(null);
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+      setPasteNotice(
+        "Tip: Press Ctrl+V (or Cmd+V on Mac) anywhere on this page to paste a copied screenshot directly!"
+      );
+      return;
+    }
+    try {
+      const clipboardItems = await navigator.clipboard.read();
+      const extractedFiles: File[] = [];
+      for (const item of clipboardItems) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = imgType.split("/")[1]?.replace("jpeg", "jpg") || "png";
+          extractedFiles.push(
+            new File([blob], `pasted_screenshot.${ext}`, { type: imgType })
+          );
+        }
+      }
+      if (extractedFiles.length === 0) {
+        setExtractError(
+          "No image found in clipboard. Copy an image or take a screenshot first, then click Paste Image or press Ctrl+V."
+        );
+        return;
+      }
+      await appendFilesToQueue(extractedFiles, "paste");
+    } catch {
+      setPasteNotice(
+        "Browser blocked direct clipboard button — simply press Ctrl+V (or Cmd+V) anywhere here to paste your image immediately."
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!currentUser || activeTab !== "grid") return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (handleClipboardPasteEvent(e.clipboardData?.items)) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [currentUser, activeTab, handleClipboardPasteEvent]);
+
   const handleRemoveUploadedFile = (index: number) => {
-    if (!isAdmin) return;
+    const target = uploadedFiles[index];
     setUploadedFiles((prev) => prev.filter((_, i) => i !== index));
+    if (target) {
+      logClientActivity({
+        action: "file_removed",
+        chapter: topic,
+        summary: `Removed queued file "${target.name}"`,
+      });
+    }
+  };
+
+  const handleClearUploadedFiles = () => {
+    if (uploadedFiles.length === 0) return;
+    const count = uploadedFiles.length;
+    setUploadedFiles([]);
+    logClientActivity({
+      action: "file_removed",
+      chapter: topic,
+      summary: `Cleared ${count} queued file(s) from upload queue`,
+    });
   };
 
   const handleSaveToArchiveAndAdvance = async (
@@ -931,7 +1124,9 @@ export default function App() {
   ) => {
     try {
       const res = await authFetch(
-        `/api/archives/${encodeURIComponent(archiveId)}`
+        `/api/archives/${encodeURIComponent(archiveId)}?mode=${encodeURIComponent(
+          mode
+        )}`
       );
       const data = await res.json();
       if (!res.ok || !data.archive) return;
@@ -978,12 +1173,16 @@ export default function App() {
   };
 
   const handleDeleteArchive = async (archiveId: string) => {
-    if (!isAdmin) return;
     try {
-      await authFetch(`/api/archives/${encodeURIComponent(archiveId)}`, {
+      const res = await authFetch(`/api/archives/${encodeURIComponent(archiveId)}`, {
         method: "DELETE",
       });
-      await fetchProviderAndInbox();
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setExtractError(data.error || "Could not delete archived set.");
+        return;
+      }
+      await Promise.all([fetchProviderAndInbox(), fetchAuthProfileAndAdmin()]);
     } catch {
       // ignore
     }
@@ -1592,14 +1791,24 @@ export default function App() {
   };
 
   const handleDeleteQuestion = (qid: string) => {
-    if (!isAdmin) return;
+    const targetRow = questions.find((q) => q.Question_ID === qid);
     const remaining = questions.filter((q) => q.Question_ID !== qid);
     const reseq = resequenceDataset(remaining, svgs, startId);
     setQuestions(reseq.questions);
     setSvgs(reseq.svgs);
     if (reseq.questions.length > 0) {
       setSelectedQid(reseq.questions[0].Question_ID);
+    } else {
+      setSelectedQid("");
     }
+    logClientActivity({
+      action: "question_deleted",
+      chapter: targetRow?.Topic || topic,
+      summary: `Deleted question ${qid} from workspace grid`,
+      details: targetRow?.Question
+        ? targetRow.Question.slice(0, 140)
+        : undefined,
+    });
   };
 
   const handleDownloadBoth = async () => {
@@ -1845,12 +2054,13 @@ export default function App() {
 
       {/* Main Workspace Container */}
       <div className="max-w-[1440px] w-full mx-auto px-6 py-6 flex-1 flex flex-col gap-6">
-        {/* ADMIN TEAM, CHAPTER ASSIGNMENT & ISSUE REQUESTS TAB */}
+        {/* ADMIN TEAM, CHAPTER ASSIGNMENT, ISSUE REQUESTS & LIVE ACTIVITY LOG TAB */}
         {isAdmin && activeTab === "team-admin" && (
           <AdminTeamPanel
             users={adminUsers}
             assignments={adminAssignments}
             issueRequests={issueRequests}
+            activityLogs={adminActivityLogs}
             defaultTargetSetSize={targetSetSize}
             authFetch={authFetch}
             onRefreshAdminData={async () => {
@@ -1872,6 +2082,15 @@ export default function App() {
             selectedAssignmentId={selectedAssignmentId}
             defaultTargetSetSize={targetSetSize}
             onSelectAssignment={handleSelectContributorAssignment}
+            onAssignmentDeleted={(deletedId) => {
+              if (deletedId === selectedAssignmentId) {
+                setQuestions([]);
+                setSvgs({});
+                setSelectedQid("");
+                setStudioAccumulating(false);
+                setAccumulationNotice(null);
+              }
+            }}
             authFetch={authFetch}
             onRefreshMe={async () => {
               await Promise.all([
@@ -2204,7 +2423,7 @@ export default function App() {
                     Permissions
                   </label>
                   <div className="px-2.5 py-2 text-[11px] font-mono bg-slate-100 border border-slate-200 rounded-lg text-slate-700 truncate">
-                    Add Only · No Delete
+                    Add / Delete · Logged
                   </div>
                 </div>
               )}
@@ -2426,6 +2645,16 @@ export default function App() {
                   />
                   <button
                     type="button"
+                    onClick={() => void handlePasteFromClipboardButton()}
+                    disabled={isContributor && activeAssignments.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Paste copied image / screenshot directly from clipboard (or press Ctrl+V)"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5 text-sky-700" />
+                    <span>Paste Image (Ctrl+V)</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isContributor && activeAssignments.length === 0}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -2481,7 +2710,7 @@ export default function App() {
                       onClick={() => {
                         setStudioAccumulating(true);
                         setAccumulationNotice(
-                          `Active partial set (${uniqueCount} / ${targetSetSize} questions: ${actualStartId}–${actualEndId}). Upload your next image/PDF and click "Append Next Questions" to continue from ${getNextSequentialId(
+                          `Active partial set (${uniqueCount} / ${targetSetSize} questions: ${actualStartId}–${actualEndId}). Upload or paste your next image/PDF and click "Append Next Questions" to continue from ${getNextSequentialId(
                             actualEndId
                           )}.`
                         );
@@ -2503,32 +2732,142 @@ export default function App() {
                 </p>
               )}
 
+              {/* Direct Copy-Paste / Drag-and-Drop / Upload Box for Images & PDFs */}
+              <div
+                tabIndex={0}
+                onPaste={(e) => {
+                  if (handleClipboardPasteEvent(e.clipboardData?.items)) {
+                    e.preventDefault();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!(isContributor && activeAssignments.length === 0)) {
+                    setIsDraggingFiles(true);
+                  }
+                }}
+                onDragLeave={() => setIsDraggingFiles(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFiles(false);
+                  if (isContributor && activeAssignments.length === 0) return;
+                  const dropped = Array.from(e.dataTransfer.files || []);
+                  if (dropped.length > 0) {
+                    void appendFilesToQueue(dropped, "drop");
+                  }
+                }}
+                className={`border-2 border-dashed rounded-xl px-4 py-3.5 transition-colors flex flex-wrap items-center justify-between gap-3 focus:outline-none focus:border-slate-900 ${
+                  isDraggingFiles
+                    ? "border-slate-900 bg-slate-100"
+                    : "border-slate-200 bg-slate-50/70 hover:border-slate-300"
+                } ${
+                  isContributor && activeAssignments.length === 0
+                    ? "opacity-50 pointer-events-none"
+                    : ""
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                    <ImagePlus className="w-4 h-4 text-slate-700" />
+                  </div>
+                  <div className="text-xs">
+                    <div className="font-semibold text-slate-900">
+                      Direct Copy-Paste Images (Ctrl+V / Cmd+V), Drag &amp; Drop, or Upload Image &amp; PDF
+                    </div>
+                    <div className="text-slate-500 mt-0.5">
+                      Screenshot any question &amp; press{" "}
+                      <kbd className="px-1.5 py-0.5 bg-white border border-slate-200 rounded font-mono text-[10px] text-slate-700">
+                        Ctrl+V
+                      </kbd>{" "}
+                      anywhere on this tab, or drop multiple PNG / JPG / PDF files here.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteFromClipboardButton()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span>Paste Screenshot</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>Browse Image / PDF</span>
+                  </button>
+                </div>
+              </div>
+
+              {pasteNotice && (
+                <p className="text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 font-medium">
+                  {pasteNotice}
+                </p>
+              )}
+
               {uploadedFiles.length > 0 && (
-                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                  <span className="font-semibold">Queued Files:</span>
-                  {uploadedFiles.map((f, idx) => (
-                    <span
-                      key={`${f.name}-${idx}`}
-                      className="inline-flex items-center gap-1.5 font-mono text-[11px]"
-                    >
-                      <span>{f.name}</span>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveUploadedFile(idx)}
-                          className="text-slate-400 hover:text-red-600 cursor-pointer"
-                          title="Remove file"
-                        >
-                          ×
-                        </button>
-                      )}
-                      {idx < uploadedFiles.length - 1 && (
-                        <span aria-hidden="true" className="text-slate-300">
-                          ·
-                        </span>
-                      )}
+                <div className="flex flex-col gap-2.5 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900">
+                      Queued Images &amp; PDFs ({uploadedFiles.length})
                     </span>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={handleClearUploadedFiles}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:text-red-700 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Clear All</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2.5">
+                    {uploadedFiles.map((f, idx) => {
+                      const isImage = f.mimeType.startsWith("image/");
+                      return (
+                        <div
+                          key={`${f.name}-${idx}`}
+                          className="relative group flex items-center gap-2 bg-white border border-slate-200 rounded-lg p-1.5 pr-7 max-w-[240px]"
+                        >
+                          {isImage ? (
+                            <img
+                              src={`data:${f.mimeType};base64,${f.base64}`}
+                              alt={f.name}
+                              className="w-10 h-10 object-cover rounded border border-slate-100 shrink-0 bg-slate-100"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded bg-red-50 border border-red-100 flex items-center justify-center shrink-0">
+                              <FileText className="w-4 h-4 text-red-600" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div
+                              className="font-mono text-[11px] font-medium text-slate-900 truncate"
+                              title={f.name}
+                            >
+                              {f.name}
+                            </div>
+                            <div className="text-[10px] text-slate-500 uppercase font-mono">
+                              {isImage
+                                ? f.mimeType.replace("image/", "")
+                                : "PDF"}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveUploadedFile(idx)}
+                            className="absolute top-1 right-1 p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                            title={`Delete ${f.name}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
@@ -2537,10 +2876,15 @@ export default function App() {
                 value={rawPasteInput}
                 disabled={isContributor && activeAssignments.length === 0}
                 onChange={(e) => setRawPasteInput(e.target.value)}
+                onPaste={(e) => {
+                  if (handleClipboardPasteEvent(e.clipboardData?.items)) {
+                    e.preventDefault();
+                  }
+                }}
                 placeholder={
                   isContributor && activeAssignments.length === 0
-                    ? "All assigned chapters completed & removed. Wait for Admin assignment or request a chapter fix above."
-                    : "Or paste raw Physics MCQ text / OCR from your assigned chapter here to auto-convert into 21-column rows + standalone SVGs..."
+                    ? "All assigned chapters completed & removed. Create/assign a chapter above or request a chapter fix."
+                    : "Or paste raw Physics MCQ text / OCR (or Ctrl+V a question screenshot directly) to auto-convert into 21-column rows + standalone SVGs..."
                 }
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-slate-900 disabled:opacity-50"
               />
@@ -2572,7 +2916,7 @@ export default function App() {
                       matching <code className="font-mono">.xlsx</code> +{" "}
                       <code className="font-mono">.zip</code> filenames.
                       {isContributor
-                        ? " You can download each and every file below (deleting sets is disabled for Contributors)."
+                        ? " You can download or delete files below (all actions are recorded in the Admin Activity Log)."
                         : " All team-generated sets appear here automatically."}
                     </p>
                   </div>
@@ -2688,16 +3032,14 @@ export default function App() {
                                 >
                                   Open
                                 </button>
-                                {isAdmin && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteArchive(arch.id)}
-                                    className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                                    title="Delete archived set (Admin only)"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteArchive(arch.id)}
+                                  className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                                  title="Delete archived set"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -2760,14 +3102,22 @@ export default function App() {
                 {filteredQuestions.length === 0 ? (
                   <div className="p-10 text-center flex flex-col items-center gap-3">
                     <p className="text-sm font-medium text-slate-700">
-                      Workspace is ready for your new PDF, Image, or Telegram
-                      upload.
+                      Workspace is ready for your PDF or Image upload.
                     </p>
                     <p className="text-xs text-slate-500 max-w-md">
-                      Upload a local PDF/image above or pull directly from your
-                      Telegram bot in the Telegram Upload tab.
+                      Upload a PDF/image above, drag &amp; drop files, or press{" "}
+                      <strong>Ctrl+V</strong> to paste a screenshot directly.
                     </p>
                     <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isContributor && activeAssignments.length === 0}
+                        onClick={() => void handlePasteFromClipboardButton()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-800 bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100 disabled:opacity-40 cursor-pointer"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        <span>Paste Image (Ctrl+V)</span>
+                      </button>
                       <button
                         type="button"
                         disabled={isContributor && activeAssignments.length === 0}
@@ -2776,15 +3126,6 @@ export default function App() {
                       >
                         Select PDF / Image
                       </button>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab("telegram")}
-                          className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
-                        >
-                          Open Telegram Inbox
-                        </button>
-                      )}
                     </div>
                   </div>
                 ) : (
@@ -2897,18 +3238,16 @@ export default function App() {
                           "Verified 21-column row & linked SVG assets"}
                       </p>
                     </div>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleDeleteQuestion(activeQuestion.Question_ID)
-                        }
-                        className="p-1.5 text-slate-400 hover:text-red-600 rounded-md transition-colors cursor-pointer"
-                        title="Delete question row (Admin only)"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleDeleteQuestion(activeQuestion.Question_ID)
+                      }
+                      className="p-1.5 text-slate-400 hover:text-red-600 rounded-md transition-colors cursor-pointer"
+                      title="Delete question row"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
 
                   <div className="flex flex-col gap-1">

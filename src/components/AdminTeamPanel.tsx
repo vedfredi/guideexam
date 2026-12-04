@@ -1,9 +1,11 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
   UserPlus,
   Users,
@@ -15,6 +17,8 @@ import {
   LanguageMode,
 } from "../data/physicsPresets";
 import {
+  ActivityLogAction,
+  ActivityLogEntry,
   ChapterIssueRequest,
   SafePortalUser,
   TopicAssignment,
@@ -24,20 +28,201 @@ interface AdminTeamPanelProps {
   users: SafePortalUser[];
   assignments: TopicAssignment[];
   issueRequests: ChapterIssueRequest[];
+  activityLogs: ActivityLogEntry[];
   defaultTargetSetSize: number;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onRefreshAdminData: () => Promise<void>;
 }
 
+const ACTION_META: Record<
+  ActivityLogAction,
+  { label: string; category: string; badgeClass: string }
+> = {
+  login: {
+    label: "Sign In",
+    category: "auth",
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+  },
+  logout: {
+    label: "Sign Out",
+    category: "auth",
+    badgeClass: "bg-slate-100 text-slate-600 border-slate-200",
+  },
+  user_created: {
+    label: "User Created",
+    category: "auth",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  },
+  user_updated: {
+    label: "User Updated",
+    category: "auth",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+  user_deleted: {
+    label: "User Deleted",
+    category: "deletions",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+  chapter_assigned: {
+    label: "Chapter Added",
+    category: "chapters",
+    badgeClass: "bg-indigo-50 text-indigo-800 border-indigo-200",
+  },
+  chapter_bulk_assigned: {
+    label: "Bulk Assigned",
+    category: "chapters",
+    badgeClass: "bg-indigo-50 text-indigo-800 border-indigo-200",
+  },
+  chapter_deleted: {
+    label: "Chapter Deleted",
+    category: "deletions",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+  chapter_reopened: {
+    label: "Chapter Reopened",
+    category: "chapters",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+  },
+  chapter_completed: {
+    label: "Chapter Done",
+    category: "chapters",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  },
+  file_pasted: {
+    label: "Image Pasted",
+    category: "extractions",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+  file_uploaded: {
+    label: "File Uploaded",
+    category: "extractions",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+  file_removed: {
+    label: "File Removed",
+    category: "deletions",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+  questions_extracted: {
+    label: "Extracted",
+    category: "extractions",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+  question_deleted: {
+    label: "Question Deleted",
+    category: "deletions",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+  svg_generated: {
+    label: "SVG Generated",
+    category: "extractions",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+  archive_created: {
+    label: "Bundle Created",
+    category: "archives",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  },
+  archive_downloaded: {
+    label: "Downloaded",
+    category: "archives",
+    badgeClass: "bg-teal-50 text-teal-800 border-teal-200",
+  },
+  archive_shared: {
+    label: "Shared",
+    category: "archives",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  },
+  archive_deleted: {
+    label: "Archive Deleted",
+    category: "deletions",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+  issue_reported: {
+    label: "Issue Reported",
+    category: "chapters",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+  },
+  issue_resolved: {
+    label: "Issue Resolved",
+    category: "chapters",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  },
+  rules_updated: {
+    label: "Rules Updated",
+    category: "auth",
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+  },
+};
+
 export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
   users,
   assignments,
   issueRequests,
+  activityLogs,
   defaultTargetSetSize,
   authFetch,
   onRefreshAdminData,
 }) => {
   const contributors = users.filter((u) => u.role === "contributor");
+
+  // Activity Log filter state
+  const [logSearch, setLogSearch] = useState("");
+  const [logUserFilter, setLogUserFilter] = useState<string>("__ALL__");
+  const [logCategoryFilter, setLogCategoryFilter] = useState<string>("all");
+  const [clearingLogs, setClearingLogs] = useState(false);
+
+  const uniqueLogUsers = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of users) {
+      map.set(u.username, `${u.displayName} (@${u.username})`);
+    }
+    for (const entry of activityLogs) {
+      if (!map.has(entry.username)) {
+        map.set(entry.username, `${entry.displayName} (@${entry.username})`);
+      }
+    }
+    return Array.from(map.entries());
+  }, [users, activityLogs]);
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    return activityLogs.filter((entry) => {
+      if (logUserFilter !== "__ALL__" && entry.username !== logUserFilter) {
+        return false;
+      }
+      if (logCategoryFilter !== "all") {
+        const cat = ACTION_META[entry.action]?.category || "other";
+        if (cat !== logCategoryFilter) return false;
+      }
+      if (q) {
+        const hay = `${entry.displayName} ${entry.username} ${entry.action} ${
+          entry.chapter || ""
+        } ${entry.summary} ${entry.details || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [activityLogs, logSearch, logUserFilter, logCategoryFilter]);
+
+  const handleClearActivityLogs = async () => {
+    setNotice(null);
+    setError(null);
+    setClearingLogs(true);
+    try {
+      const res = await authFetch("/api/admin/activity-logs", {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not clear activity logs.");
+      setNotice("Cleared previous activity log history.");
+      await onRefreshAdminData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to clear logs.");
+    } finally {
+      setClearingLogs(false);
+    }
+  };
 
   // Create contributor state
   const [newUsername, setNewUsername] = useState("");
@@ -291,16 +476,15 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
               <span>Add Team Contributor</span>
             </h2>
             <span className="text-[11px] font-mono text-slate-500">
-              Portal Only · No-Delete Role
+              Portal Only · Full Activity Logged
             </span>
           </div>
           <p className="text-xs text-slate-500">
-            Contributors sign in to this portal, use Gemini or OpenAI to extract
-            fixed-size chapter sets, can create/assign chapters, and can
-            download all generated{" "}
-            <code className="font-mono">.xlsx</code> +{" "}
-            <code className="font-mono">.zip</code> files (without delete
-            permissions).
+            Contributors sign in to this portal, upload/paste images &amp; PDFs
+            with Gemini or OpenAI, manage chapters &amp; questions, and download
+            all generated <code className="font-mono">.xlsx</code> +{" "}
+            <code className="font-mono">.zip</code> files. Every add, download,
+            and delete is recorded in the Live Activity Log below.
           </p>
           <form onSubmit={handleCreateUser} className="flex flex-col gap-2.5">
             <div className="grid grid-cols-2 gap-2">
@@ -675,8 +859,8 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
                         </div>
                       </td>
                       <td className="py-2.5 px-4 text-slate-600">
-                        Add Chapters · Extract (Gemini/OpenAI) · Download All
-                        Files · No Delete
+                        Add / Delete Chapters &amp; Files · Extract (Gemini/OpenAI)
+                        · Download All · Logged
                       </td>
                       <td className="py-2.5 px-4 text-slate-700">
                         <strong>{userActive.length}</strong> active ·{" "}
@@ -794,6 +978,147 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
           )}
         </section>
       </div>
+
+      {/* Live Activity Log (Audit Trail of Every User & Admin Action) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-slate-800" />
+            <h2 className="text-sm font-bold text-slate-900 font-display">
+              Live Activity Log ({filteredLogs.length}
+              {filteredLogs.length !== activityLogs.length
+                ? ` of ${activityLogs.length}`
+                : ""}{" "}
+              Events)
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Search user, chapter, file..."
+                className="pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 w-48"
+              />
+            </div>
+
+            <select
+              value={logUserFilter}
+              onChange={(e) => setLogUserFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+            >
+              <option value="__ALL__">All Users</option>
+              {uniqueLogUsers.map(([uname, label]) => (
+                <option key={uname} value={uname}>
+                  {label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={logCategoryFilter}
+              onChange={(e) => setLogCategoryFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+            >
+              <option value="all">All Actions</option>
+              <option value="deletions">Deletions Only</option>
+              <option value="extractions">Extractions &amp; Uploads</option>
+              <option value="chapters">Chapters &amp; Issues</option>
+              <option value="archives">Downloads &amp; Archives</option>
+              <option value="auth">Auth &amp; Team</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => void onRefreshAdminData()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+
+            {activityLogs.length > 0 && (
+              <button
+                type="button"
+                disabled={clearingLogs}
+                onClick={handleClearActivityLogs}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-50 rounded-lg cursor-pointer"
+                title="Clear activity log history"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{clearingLogs ? "Clearing..." : "Clear Log"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {filteredLogs.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            {activityLogs.length === 0
+              ? "No activity recorded yet. Every sign-in, image paste/upload, extraction, chapter change, download, and deletion will appear here automatically."
+              : "No activity entries match your current filter."}
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 z-10">
+                <tr className="bg-slate-900 text-white font-mono text-[11px]">
+                  <th className="py-2.5 px-4 whitespace-nowrap">Time</th>
+                  <th className="py-2.5 px-4 whitespace-nowrap">User</th>
+                  <th className="py-2.5 px-4 whitespace-nowrap">Action</th>
+                  <th className="py-2.5 px-4 whitespace-nowrap">Chapter</th>
+                  <th className="py-2.5 px-4">Activity Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {filteredLogs.map((entry) => {
+                  const meta = ACTION_META[entry.action] || {
+                    label: entry.action,
+                    category: "other",
+                    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+                  };
+                  return (
+                    <tr key={entry.id} className="hover:bg-slate-50 align-top">
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                        {new Date(entry.timestamp).toLocaleString()}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <div className="font-semibold text-slate-900">
+                          {entry.displayName}
+                        </div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          @{entry.username} · {entry.role}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded border text-[10px] font-mono font-semibold uppercase ${meta.badgeClass}`}
+                        >
+                          {meta.label}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                        {entry.chapter || "—"}
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-800">
+                        <div className="font-medium">{entry.summary}</div>
+                        {entry.details && (
+                          <div className="text-[11px] text-slate-500 mt-0.5 break-words">
+                            {entry.details}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 };

@@ -7,24 +7,26 @@ import path from "path";
 import { fileURLToPath } from "url";
 import * as XLSX from "xlsx";
 import {
-  GenerateContentParameters,
-  GenerateContentResponse,
+  type GenerateContentParameters,
+  type GenerateContentResponse,
   GoogleGenAI,
   ThinkingLevel,
   Type,
 } from "@google/genai";
 import {
   APPROVED_TOPICS,
-  ApprovedTopic,
-  DifficultyLevel,
-  DifficultyMode,
+  type ApprovedTopic,
+  type DifficultyLevel,
+  type DifficultyMode,
   EXCEL_HEADERS,
-  QuestionRow,
-} from "./src/data/physicsPresets";
+  type QuestionRow,
+} from "./src/data/physicsPresets.ts";
 import {
+  type ActivityLogAction,
   authenticateUser,
-  ChapterIssueRequest,
+  type ChapterIssueRequest,
   claimFirstRunAdmin,
+  clearActivityLogs,
   createBulkTopicAssignments,
   createContributorUser,
   createIssueRequest,
@@ -36,23 +38,26 @@ import {
   getUserByTelegramChatId,
   hasEnvAdminPasscode,
   issueSessionToken,
-  IssueType,
+  type IssueType,
   linkTelegramByCode,
+  listActivityLogs,
   listAllUsers,
   listAssignments,
   listIssueRequests,
   markAssignmentCompleted,
   needsFirstRunAdminSetup,
+  recordActivityLog,
   removeAssignmentByAdmin,
+  removeAssignmentForUser,
   reopenAssignmentByAdmin,
   resolveIssueRequest,
   revokeSessionToken,
-  SafePortalUser,
-  TopicAssignment,
+  type SafePortalUser,
+  type TopicAssignment,
   updatePortalSettings,
   updateUserDetails,
   verifySessionToken,
-} from "./server/rbacStore";
+} from "./server/rbacStore.ts";
 
 dotenv.config();
 
@@ -164,7 +169,14 @@ interface GeneratedArchiveBundle {
   sharedAt?: string;
 }
 
-const ARCHIVES_DISK_PATH = path.resolve(__dirname, ".generated_archives.json");
+const dataDir = path.resolve(process.env.DATA_DIR?.trim() || __dirname);
+try {
+  fs.mkdirSync(dataDir, { recursive: true });
+} catch {
+  // non-fatal directory creation failure
+}
+
+const ARCHIVES_DISK_PATH = path.join(dataDir, ".generated_archives.json");
 const MAX_GENERATED_ARCHIVES = 50;
 
 // In-memory bounded Telegram inbox, Admin Set Rules, Accumulators & Generated Archives
@@ -223,6 +235,7 @@ function loadArchivesFromDisk(): void {
 
 function saveArchivesToDisk(): void {
   try {
+    fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(
       ARCHIVES_DISK_PATH,
       JSON.stringify(
@@ -363,26 +376,62 @@ function parseCaptionHintsServer(
   return { config: next, explicitTopicInCaption };
 }
 
+function normalizeEnvValue(rawValue?: string): string {
+  let raw = (rawValue || "").trim();
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith('"') && raw.endsWith('"')) ||
+      (raw.startsWith("'") && raw.endsWith("'")))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
+function isPlaceholderEnvValue(rawValue?: string): boolean {
+  const val = normalizeEnvValue(rawValue);
+  if (!val) return true;
+  const upper = val.toUpperCase();
+  return (
+    upper.startsWith("MY_") ||
+    upper.startsWith("YOUR_") ||
+    upper.startsWith("PLACEHOLDER") ||
+    upper === "CHANGE_ME" ||
+    upper === "REPLACE_ME"
+  );
+}
+
+function getConfiguredAppUrl(): string {
+  const raw = normalizeEnvValue(process.env.APP_URL).replace(/\/+$/, "");
+  if (!raw || isPlaceholderEnvValue(raw)) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return raw;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 function hasGeminiKey(): boolean {
-  const k = process.env.GEMINI_API_KEY?.trim();
-  return Boolean(k && k !== "MY_GEMINI_API_KEY");
+  return !isPlaceholderEnvValue(process.env.GEMINI_API_KEY);
 }
 
 function hasOpenAiKey(): boolean {
-  const k = process.env.OPENAI_API_KEY?.trim();
-  return Boolean(k && k !== "MY_OPENAI_API_KEY");
+  return !isPlaceholderEnvValue(process.env.OPENAI_API_KEY);
 }
 
 function hasTelegramToken(): boolean {
-  const t = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  return Boolean(t && t !== "MY_TELEGRAM_BOT_TOKEN");
+  return !isPlaceholderEnvValue(process.env.TELEGRAM_BOT_TOKEN);
 }
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+  const apiKey = normalizeEnvValue(process.env.GEMINI_API_KEY);
+  if (isPlaceholderEnvValue(apiKey)) {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Configure it in Settings > Secrets."
+      "GEMINI_API_KEY is not configured or still set to a placeholder. Add a valid key in Settings > Secrets."
     );
   }
   return new GoogleGenAI({
@@ -483,10 +532,10 @@ async function callOpenAiExtract(args: {
   userPrompt: string;
   files: Array<{ base64: string; mimeType: string; name?: string }>;
 }): Promise<Record<string, unknown>> {
-  const apiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_OPENAI_API_KEY") {
+  const apiKey = normalizeEnvValue(process.env.OPENAI_API_KEY);
+  if (isPlaceholderEnvValue(apiKey)) {
     throw new Error(
-      "OPENAI_API_KEY is not configured. Add OPENAI_API_KEY in Settings > Secrets."
+      "OPENAI_API_KEY is not configured or still set to a placeholder. Add OPENAI_API_KEY in Settings > Secrets."
     );
   }
 
@@ -554,10 +603,10 @@ async function callOpenAiGenerateSvg(args: {
   prompt: string;
   questionContext?: string;
 }): Promise<{ svgXml: string }> {
-  const apiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_OPENAI_API_KEY") {
+  const apiKey = normalizeEnvValue(process.env.OPENAI_API_KEY);
+  if (isPlaceholderEnvValue(apiKey)) {
     throw new Error(
-      "OPENAI_API_KEY is not configured. Add OPENAI_API_KEY in Settings > Secrets."
+      "OPENAI_API_KEY is not configured or still set to a placeholder. Add OPENAI_API_KEY in Settings > Secrets."
     );
   }
 
@@ -2626,6 +2675,11 @@ async function startServer() {
         telegramChatId,
       });
       const token = issueSessionToken(adminUser);
+      recordActivityLog({
+        user: adminUser,
+        action: "login",
+        summary: `Initialized first-run Admin account (@${adminUser.username}) and signed in`,
+      });
       res.status(201).json({ ok: true, token, user: adminUser });
     } catch (error: unknown) {
       const msg = formatCleanApiError(error);
@@ -2644,12 +2698,27 @@ async function startServer() {
       return;
     }
     const token = issueSessionToken(user);
+    recordActivityLog({
+      user,
+      action: "login",
+      summary: `${user.displayName} (@${user.username}) signed into the portal`,
+    });
     res.json({ ok: true, token, user });
   });
 
   app.post("/api/auth/logout", (req, res) => {
     const token = extractBearerToken(req);
-    if (token) revokeSessionToken(token);
+    if (token) {
+      const user = verifySessionToken(token);
+      if (user) {
+        recordActivityLog({
+          user,
+          action: "logout",
+          summary: `${user.displayName} (@${user.username}) signed out`,
+        });
+      }
+      revokeSessionToken(token);
+    }
     res.json({ ok: true });
   });
 
@@ -2698,6 +2767,7 @@ async function startServer() {
         users: listAllUsers(),
         assignments: listAssignments(),
         issueRequests: listIssueRequests(),
+        activityLogs: listActivityLogs(300),
         portalSettings: {
           adminTelegramChatId: settings.adminTelegramChatId,
           botUsername: settings.botUsername || detectedBotUsername || "",
@@ -2706,6 +2776,64 @@ async function startServer() {
       });
     }
   );
+
+  app.get(
+    "/api/admin/activity-logs",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      const limit = Number(req.query.limit) || 300;
+      res.json({ activityLogs: listActivityLogs(limit) });
+    }
+  );
+
+  app.delete(
+    "/api/admin/activity-logs",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      clearActivityLogs();
+      recordActivityLog({
+        user: req.authUser!,
+        action: "rules_updated",
+        summary: "Cleared previous activity log history",
+      });
+      res.json({ ok: true, activityLogs: listActivityLogs(300) });
+    }
+  );
+
+  // POST /api/activity/log — authenticated client-side activity reporting (e.g. pasted image, removed file, deleted question)
+  const CLIENT_ALLOWED_LOG_ACTIONS = new Set<ActivityLogAction>([
+    "file_pasted",
+    "file_uploaded",
+    "file_removed",
+    "question_deleted",
+  ]);
+  app.post("/api/activity/log", requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const { action, summary, chapter, details } = req.body as {
+      action?: ActivityLogAction;
+      summary?: string;
+      chapter?: string;
+      details?: string;
+    };
+    if (!action || !CLIENT_ALLOWED_LOG_ACTIONS.has(action)) {
+      res.status(400).json({ error: "Unsupported activity action." });
+      return;
+    }
+    if (!summary || !String(summary).trim()) {
+      res.status(400).json({ error: "Activity summary is required." });
+      return;
+    }
+    const entry = recordActivityLog({
+      user,
+      action,
+      summary: String(summary).trim(),
+      chapter: chapter ? String(chapter).trim() : undefined,
+      details: details ? String(details).trim() : undefined,
+    });
+    res.status(201).json({ ok: true, entry });
+  });
 
   app.post(
     "/api/admin/users",
@@ -2724,6 +2852,11 @@ async function startServer() {
           displayName: displayName || "",
           password: password || "",
           telegramChatId,
+        });
+        recordActivityLog({
+          user: req.authUser!,
+          action: "user_created",
+          summary: `Created contributor account ${created.displayName} (@${created.username})`,
         });
         res.status(201).json({ ok: true, user: created });
       } catch (error: unknown) {
@@ -2750,6 +2883,11 @@ async function startServer() {
           password,
           active,
         });
+        recordActivityLog({
+          user: req.authUser!,
+          action: "user_updated",
+          summary: `Updated account details for ${updated.displayName} (@${updated.username})`,
+        });
         res.json({ ok: true, user: updated });
       } catch (error: unknown) {
         res.status(400).json({ error: formatCleanApiError(error) });
@@ -2763,7 +2901,12 @@ async function startServer() {
     requireAdmin,
     (req: AuthedRequest, res) => {
       try {
-        deleteContributorUser(req.params.id);
+        const removed = deleteContributorUser(req.params.id);
+        recordActivityLog({
+          user: req.authUser!,
+          action: "user_deleted",
+          summary: `Deleted contributor account ${removed.displayName} (@${removed.username})`,
+        });
         res.json({ ok: true });
       } catch (error: unknown) {
         res.status(400).json({ error: formatCleanApiError(error) });
@@ -2792,6 +2935,14 @@ async function startServer() {
           languageMode: languageMode || "en",
           targetSetSize: targetSetSize || adminSetRules.targetSetSize,
           assignedBy: req.authUser!.username,
+        });
+
+        recordActivityLog({
+          user: req.authUser!,
+          action: "chapter_assigned",
+          chapter: assignment.topic,
+          summary: `Assigned "${assignment.topic}" to ${assignment.displayName} (@${assignment.username})`,
+          details: `${assignment.difficultyMode} · Fixed ${assignment.targetSetSize} Qs · ${assignment.languageMode}`,
         });
 
         res.status(201).json({ ok: true, assignment });
@@ -2827,6 +2978,14 @@ async function startServer() {
           Math.min(200, Math.round(Number(targetSetSize) || adminSetRules.targetSetSize))
         ),
         assignedBy: user.username,
+      });
+
+      recordActivityLog({
+        user,
+        action: "chapter_assigned",
+        chapter: assignment.topic,
+        summary: `Created chapter "${assignment.topic}" for ${assignment.displayName}`,
+        details: `${assignment.difficultyMode} · Fixed ${assignment.targetSetSize} Qs · ${assignment.languageMode}`,
       });
 
       res.status(201).json({ ok: true, assignment });
@@ -2880,6 +3039,23 @@ async function startServer() {
           assignedBy: req.authUser!.username,
         });
 
+        const uniqueTopics = Array.from(new Set(result.created.map((a) => a.topic)));
+        const uniqueUsers = Array.from(
+          new Set(result.created.map((a) => `${a.displayName} (@${a.username})`))
+        );
+        recordActivityLog({
+          user: req.authUser!,
+          action: "chapter_bulk_assigned",
+          chapter:
+            uniqueTopics.length === 1
+              ? uniqueTopics[0]
+              : `${uniqueTopics.length} chapters`,
+          summary: `Bulk assigned ${result.created.length} chapter(s) to ${uniqueUsers.join(", ")}`,
+          details: `${uniqueTopics.slice(0, 6).join(", ")}${
+            uniqueTopics.length > 6 ? ` +${uniqueTopics.length - 6} more` : ""
+          }`,
+        });
+
         res.status(201).json({
           ok: true,
           assignments: result.created,
@@ -2925,6 +3101,20 @@ async function startServer() {
         assignedBy: user.username,
       });
 
+      const uniqueTopics = Array.from(new Set(result.created.map((a) => a.topic)));
+      recordActivityLog({
+        user,
+        action: "chapter_bulk_assigned",
+        chapter:
+          uniqueTopics.length === 1
+            ? uniqueTopics[0]
+            : `${uniqueTopics.length} chapters`,
+        summary: `Added ${result.created.length} chapter(s) to queue`,
+        details: `${uniqueTopics.slice(0, 6).join(", ")}${
+          uniqueTopics.length > 6 ? ` +${uniqueTopics.length - 6} more` : ""
+        }`,
+      });
+
       res.status(201).json({
         ok: true,
         assignments: result.created,
@@ -2936,6 +3126,28 @@ async function startServer() {
     }
   });
 
+  // DELETE /api/assignments/:id — Users can delete their own chapter assignment (Admin can delete any)
+  app.delete("/api/assignments/:id", requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const removed = removeAssignmentForUser(req.params.id, user);
+      recordActivityLog({
+        user,
+        action: "chapter_deleted",
+        chapter: removed.topic,
+        summary: `Deleted chapter "${removed.topic}" (${removed.difficultyMode} · Fixed ${removed.targetSetSize} Qs)`,
+        details:
+          removed.userId !== user.id
+            ? `Previously assigned to ${removed.displayName} (@${removed.username})`
+            : undefined,
+      });
+      res.json({ ok: true, removed });
+    } catch (error: unknown) {
+      const msg = formatCleanApiError(error);
+      res.status(msg.includes("only delete your own") ? 403 : 400).json({ error: msg });
+    }
+  });
+
   app.post(
     "/api/admin/assignments/:id/reopen",
     requireAuth,
@@ -2943,6 +3155,12 @@ async function startServer() {
     (req: AuthedRequest, res) => {
       try {
         const updated = reopenAssignmentByAdmin(req.params.id);
+        recordActivityLog({
+          user: req.authUser!,
+          action: "chapter_reopened",
+          chapter: updated.topic,
+          summary: `Reopened "${updated.topic}" for ${updated.displayName} (@${updated.username})`,
+        });
         res.json({ ok: true, assignment: updated });
       } catch (error: unknown) {
         res.status(400).json({ error: formatCleanApiError(error) });
@@ -2956,7 +3174,13 @@ async function startServer() {
     requireAdmin,
     (req: AuthedRequest, res) => {
       try {
-        removeAssignmentByAdmin(req.params.id);
+        const removed = removeAssignmentByAdmin(req.params.id);
+        recordActivityLog({
+          user: req.authUser!,
+          action: "chapter_deleted",
+          chapter: removed.topic,
+          summary: `Removed assignment "${removed.topic}" from ${removed.displayName} (@${removed.username})`,
+        });
         res.json({ ok: true });
       } catch (error: unknown) {
         res.status(400).json({ error: formatCleanApiError(error) });
@@ -2982,6 +3206,14 @@ async function startServer() {
           adminNote,
           adminUsername: req.authUser!.username,
           defaultTargetSetSize: adminSetRules.targetSetSize,
+        });
+
+        recordActivityLog({
+          user: req.authUser!,
+          action: "issue_resolved",
+          chapter: result.updatedAssignment?.topic || result.request.topic,
+          summary: `Resolved issue (${action || "resolve"}) for ${result.request.displayName} on "${result.request.topic}"`,
+          details: adminNote ? `Note: ${adminNote}` : undefined,
         });
 
         res.json({ ok: true, ...result });
@@ -3051,6 +3283,14 @@ async function startServer() {
         reason: reason || "",
       });
 
+      recordActivityLog({
+        user,
+        action: "issue_reported",
+        chapter: created.topic,
+        summary: `Reported chapter issue (${created.issueType.replace(/_/g, " ")}) on "${created.topic}"`,
+        details: created.reason,
+      });
+
       res.status(201).json({ ok: true, issueRequest: created });
     } catch (error: unknown) {
       res.status(400).json({ error: formatCleanApiError(error) });
@@ -3061,9 +3301,25 @@ async function startServer() {
   // PROVIDER & EXTRACTION ROUTES (AUTHENTICATED + TOPIC-ENFORCED)
   // =========================================================================
 
+  // GET /api/health — lightweight readiness & non-secret config check
+  app.get("/api/health", (_req, res) => {
+    const distIndex = path.resolve(__dirname, "dist", "index.html");
+    res.json({
+      ok: true,
+      mode: process.env.NODE_ENV === "production" ? "production" : "development",
+      distBuilt: fs.existsSync(distIndex),
+      env: {
+        geminiConfigured: hasGeminiKey(),
+        openaiConfigured: hasOpenAiKey(),
+        adminPasscodeConfigured: hasEnvAdminPasscode(),
+        appUrlConfigured: Boolean(getConfiguredAppUrl()),
+      },
+    });
+  });
+
   // GET /api/providers — returns boolean readiness flags only (never exposes keys/tokens)
   app.get("/api/providers", requireAuth, (req: AuthedRequest, res) => {
-    const appUrl = (process.env.APP_URL || "").replace(/\/+$/, "");
+    const appUrl = getConfiguredAppUrl();
     const user = req.authUser!;
     const visibleInboxCount =
       user.role === "admin"
@@ -3075,10 +3331,10 @@ async function startServer() {
       geminiConfigured: hasGeminiKey(),
       openaiConfigured: hasOpenAiKey(),
       telegramConfigured: hasTelegramToken(),
-      telegramAutoPolling: hasTelegramToken(),
+      telegramAutoPolling: false,
       lastPollAt,
-      webhookSecretConfigured: Boolean(
-        process.env.TELEGRAM_WEBHOOK_SECRET?.trim()
+      webhookSecretConfigured: !isPlaceholderEnvValue(
+        process.env.TELEGRAM_WEBHOOK_SECRET
       ),
       webhookEndpoint: appUrl
         ? `${appUrl}/api/telegram/webhook`
@@ -3186,6 +3442,25 @@ async function startServer() {
           Topic: enforcedTopic,
         }));
 
+        const uniqueExtractedCount = new Set(
+          strictlyTaggedQuestions.map((q) => q.Question_ID)
+        ).size;
+        const svgCount = Object.keys(result.svgs || {}).length;
+        const sourceDesc =
+          normalizedFiles.length > 0
+            ? `${normalizedFiles.length} file(s): ${normalizedFiles
+                .map((f) => f.name || f.mimeType)
+                .slice(0, 3)
+                .join(", ")}`
+            : "pasted text";
+        recordActivityLog({
+          user,
+          action: "questions_extracted",
+          chapter: enforcedTopic,
+          summary: `Extracted ${uniqueExtractedCount} question(s) & ${svgCount} SVG(s) via ${(result.usedProvider || provider).toUpperCase()}`,
+          details: `Source: ${sourceDesc} · ${enforcedDifficulty} · ${enforcedLanguage}`,
+        });
+
         res.json({
           ...result,
           detectedTopic: enforcedTopic,
@@ -3242,26 +3517,39 @@ Requirements:
         return JSON.parse((response.text ?? "{}").trim());
       };
 
+      const respondWithSvgLog = (
+        parsed: Record<string, unknown>,
+        usedProvider: string
+      ) => {
+        recordActivityLog({
+          user: req.authUser!,
+          action: "svg_generated",
+          summary: `Regenerated diagram SVG "${filename}" via ${usedProvider.toUpperCase()}`,
+          details: prompt ? prompt.slice(0, 160) : undefined,
+        });
+        res.json({ ...parsed, usedProvider });
+      };
+
       if (provider === "openai") {
         const parsed = await callOpenAiGenerateSvg({
           filename,
           prompt,
           questionContext,
         });
-        res.json({ ...parsed, usedProvider: "openai" });
+        respondWithSvgLog(parsed, "openai");
         return;
       }
 
       if (provider === "gemini") {
         const parsed = await runGeminiSvg();
-        res.json({ ...parsed, usedProvider: "gemini" });
+        respondWithSvgLog(parsed, "gemini");
         return;
       }
 
       if (hasGeminiKey()) {
         try {
           const parsed = await runGeminiSvg();
-          res.json({ ...parsed, usedProvider: "gemini" });
+          respondWithSvgLog(parsed, "gemini");
         } catch (geminiErr: unknown) {
           if (hasOpenAiKey()) {
             const parsed = await callOpenAiGenerateSvg({
@@ -3269,7 +3557,7 @@ Requirements:
               prompt,
               questionContext,
             });
-            res.json({ ...parsed, usedProvider: "openai" });
+            respondWithSvgLog(parsed, "openai");
           } else {
             throw geminiErr;
           }
@@ -3280,7 +3568,7 @@ Requirements:
           prompt,
           questionContext,
         });
-        res.json({ ...parsed, usedProvider: "openai" });
+        respondWithSvgLog(parsed, "openai");
       } else {
         throw new Error(
           "Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured in Settings > Secrets."
@@ -3627,6 +3915,12 @@ Requirements:
 
         saveArchivesToDisk();
 
+        recordActivityLog({
+          user: req.authUser!,
+          action: "rules_updated",
+          summary: `Updated set rules (Target ${adminSetRules.targetSetSize} Qs · Lock ${adminSetRules.lockSetSize ? "ON" : "OFF"} · Next ID ${adminSetRules.nextGlobalStartId})`,
+        });
+
         const accumulators = Array.from(chatAccumulators.values()).map((acc) => {
           const ids = getUniqueQuestionIds(acc.questions);
           return {
@@ -3684,6 +3978,27 @@ Requirements:
     if (!archive) {
       res.status(404).json({ error: "Generated archive bundle not found." });
       return;
+    }
+    const mode = String(req.query.mode || "").trim().toLowerCase();
+    if (mode === "xlsx" || mode === "zip" || mode === "both" || mode === "load") {
+      const label =
+        mode === "xlsx"
+          ? archive.xlsxFilename
+          : mode === "zip"
+          ? archive.zipFilename
+          : mode === "both"
+          ? `${archive.xlsxFilename} + ${archive.zipFilename}`
+          : `loaded ${archive.baseName} into workspace`;
+      recordActivityLog({
+        user: req.authUser!,
+        action: "archive_downloaded",
+        chapter: archive.topic,
+        summary:
+          mode === "load"
+            ? `Loaded archived set "${archive.baseName}" into workspace`
+            : `Downloaded ${label}`,
+        details: `${archive.startId}–${archive.endId} (${archive.uniqueQuestionCount} Qs · ${archive.svgCount} SVGs)`,
+      });
     }
     res.json({ archive });
   });
@@ -3792,6 +4107,23 @@ Requirements:
           sharedWithAdmin: Boolean(shareWithAdmin),
         });
 
+      recordActivityLog({
+        user,
+        action: "archive_created",
+        chapter: archive.topic,
+        summary: `Generated ${archive.xlsxFilename} & ${archive.zipFilename}`,
+        details: `${archive.startId}–${archive.endId} · ${archive.uniqueQuestionCount} Qs · ${archive.svgCount} SVGs`,
+      });
+
+      if (completedAssignment) {
+        recordActivityLog({
+          user,
+          action: "chapter_completed",
+          chapter: completedAssignment.topic,
+          summary: `Completed & auto-removed chapter "${completedAssignment.topic}" (${archive.startId}–${archive.endId})`,
+        });
+      }
+
       res.json({
         ok: true,
         archive: {
@@ -3840,6 +4172,14 @@ Requirements:
         archive.sharedAt = new Date().toISOString();
         saveArchivesToDisk();
 
+        recordActivityLog({
+          user: req.authUser!,
+          action: "archive_shared",
+          chapter: archive.topic,
+          summary: `Shared ${archive.baseName} with Admin`,
+          details: `${archive.startId}–${archive.endId} (${archive.uniqueQuestionCount} Qs)`,
+        });
+
         res.json({
           ok: true,
           sharedAt: archive.sharedAt,
@@ -3851,22 +4191,26 @@ Requirements:
     }
   );
 
-  // DELETE /api/archives/:id — ADMIN ONLY (Contributors CANNOT delete archives!)
-  app.delete(
-    "/api/archives/:id",
-    requireAuth,
-    requireAdmin,
-    (req: AuthedRequest, res) => {
-      const idx = generatedArchives.findIndex((a) => a.id === req.params.id);
-      if (idx === -1) {
-        res.status(404).json({ error: "Archive entry not found." });
-        return;
-      }
-      generatedArchives.splice(idx, 1);
-      saveArchivesToDisk();
-      res.json({ ok: true });
+  // DELETE /api/archives/:id — Authenticated users (Admin & Contributors) can delete archive entries; every deletion is recorded in the Admin Activity Log
+  app.delete("/api/archives/:id", requireAuth, (req: AuthedRequest, res) => {
+    const idx = generatedArchives.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: "Archive entry not found." });
+      return;
     }
-  );
+    const [removed] = generatedArchives.splice(idx, 1);
+    saveArchivesToDisk();
+
+    recordActivityLog({
+      user: req.authUser!,
+      action: "archive_deleted",
+      chapter: removed.topic,
+      summary: `Deleted archive ${removed.xlsxFilename} & ${removed.zipFilename}`,
+      details: `${removed.startId}–${removed.endId} (${removed.uniqueQuestionCount} Qs · Originally by ${removed.createdByName || removed.createdByUsername || "Portal"})`,
+    });
+
+    res.json({ ok: true });
+  });
 
   // POST /api/telegram/send-bundle — pushes generated <BaseName>.xlsx and matching <BaseName>.zip to Telegram
   app.post(
@@ -3978,30 +4322,92 @@ Requirements:
     }
   );
 
+  // Ensure unmatched /api/* endpoints return JSON 404 instead of SPA HTML
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API route not found." });
+  });
+
   const isProd = process.env.NODE_ENV === "production";
+  const distPath = path.resolve(__dirname, "dist");
+  const distIndexPath = path.join(distPath, "index.html");
+
+  const mountStaticDist = (): boolean => {
+    if (!fs.existsSync(distIndexPath)) {
+      return false;
+    }
+    app.use(
+      express.static(distPath, {
+        index: "index.html",
+        maxAge: isProd ? "1h" : 0,
+      })
+    );
+    app.get("*", (_req, res) => {
+      res.sendFile(distIndexPath);
+    });
+    return true;
+  };
+
+  let servingMode = "production (dist/)";
   if (!isProd) {
     process.env.DISABLE_HMR = "true";
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, watch: null },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, "dist");
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get("*", (_req, res) => {
-        res.sendFile(path.join(distPath, "index.html"));
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, watch: null },
+        appType: "spa",
       });
+      app.use(vite.middlewares);
+      servingMode = "development (Vite middleware, HMR disabled)";
+    } catch (viteErr) {
+      console.warn(
+        "[server] Vite middleware unavailable, falling back to dist/ static bundle:",
+        viteErr instanceof Error ? viteErr.message : viteErr
+      );
+      if (!mountStaticDist()) {
+        console.warn(
+          "[server] dist/index.html not found. Run `npm run build` to build the frontend bundle."
+        );
+      } else {
+        servingMode = "fallback static (dist/)";
+      }
+    }
+  } else {
+    if (!mountStaticDist()) {
+      console.warn(
+        "[server] Production mode active, but dist/index.html was not found. Run `npm run build` before starting."
+      );
+      app.get("*", (_req, res) => {
+        res
+          .status(503)
+          .send(
+            "Frontend build not found (dist/index.html missing). Run `npm run build` first."
+          );
+      });
+      servingMode = "production (dist/ missing)";
     }
   }
 
-  // Dev server MUST listen on port 3000 (process.env.PORT may be 8080 for the outer container proxy)
+  // In production/preview, honor process.env.PORT || 3000; in AI Studio dev container, keep port 3000
   const port = isProd ? Number(process.env.PORT) || 3000 : 3000;
   app.listen(port, "0.0.0.0", () => {
-    console.log(`Server listening on http://0.0.0.0:${port}`);
+    console.log(
+      `Server listening on http://0.0.0.0:${port} [${servingMode}]`
+    );
+    console.log(
+      `Env readiness: GEMINI_API_KEY=${
+        hasGeminiKey() ? "configured" : "missing/placeholder"
+      }, OPENAI_API_KEY=${
+        hasOpenAiKey() ? "configured" : "missing/placeholder"
+      }, ADMIN_PASSCODE=${
+        hasEnvAdminPasscode()
+          ? "configured"
+          : "not set (using local/first-run admin)"
+      }, APP_URL=${getConfiguredAppUrl() ? "configured" : "not set"}, DATA_DIR=${dataDir}`
+    );
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("[server] Fatal startup error:", err);
+  process.exit(1);
+});

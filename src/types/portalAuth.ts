@@ -64,3 +64,42 @@ export interface PortalSettingsInfo {
   adminTelegramConfigured: boolean;
   adminTelegramChatId?: string;
 }
+
+export type ActivityLogAction =
+  | "login"
+  | "logout"
+  | "user_created"
+  | "user_updated"
+  | "user_deleted"
+  | "chapter_assigned"
+  | "chapter_bulk_assigned"
+  | "chapter_deleted"
+  | "chapter_reopened"
+  | "chapter_completed"
+  | "file_pasted"
+  | "file_uploaded"
+  | "file_removed"
+  | "questions_extracted"
+  | "question_deleted"
+  | "svg_generated"
+  | "archive_created"
+  | "archive_downloaded"
+  | "archive_shared"
+  | "archive_deleted"
+  | "issue_reported"
+  | "issue_resolved"
+  | "rules_updated";
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  action: ActivityLogAction;
+  summary: string;
+  chapter?: string;
+  details?: string;
+}
+

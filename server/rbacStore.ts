@@ -1,12 +1,15 @@
 import crypto from "crypto";
+import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
   APPROVED_TOPICS,
-  ApprovedTopic,
-  DifficultyMode,
-} from "../src/data/physicsPresets";
+  type ApprovedTopic,
+  type DifficultyMode,
+} from "../src/data/physicsPresets.ts";
+
+dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -88,19 +91,69 @@ export interface PortalSettings {
   botUsername: string;
 }
 
+export type ActivityLogAction =
+  | "login"
+  | "logout"
+  | "user_created"
+  | "user_updated"
+  | "user_deleted"
+  | "chapter_assigned"
+  | "chapter_bulk_assigned"
+  | "chapter_deleted"
+  | "chapter_reopened"
+  | "chapter_completed"
+  | "file_pasted"
+  | "file_uploaded"
+  | "file_removed"
+  | "questions_extracted"
+  | "question_deleted"
+  | "svg_generated"
+  | "archive_created"
+  | "archive_downloaded"
+  | "archive_shared"
+  | "archive_deleted"
+  | "issue_reported"
+  | "issue_resolved"
+  | "rules_updated";
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  action: ActivityLogAction;
+  summary: string;
+  chapter?: string;
+  details?: string;
+}
+
 interface PersistedRbacState {
   users: PortalUser[];
   assignments: TopicAssignment[];
   issueRequests: ChapterIssueRequest[];
+  activityLogs: ActivityLogEntry[];
   settings: PortalSettings;
 }
 
-const RBAC_STORE_PATH = path.resolve(
-  __dirname,
-  "..",
-  ".portal_rbac_store.json"
+const DEFAULT_DATA_DIR = path.resolve(__dirname, "..");
+export const DATA_DIR = path.resolve(
+  process.env.DATA_DIR?.trim() || DEFAULT_DATA_DIR
 );
-const SESSION_KEY_PATH = path.resolve(__dirname, "..", ".portal_session_key");
+
+function ensureDataDirExists(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch {
+    // non-fatal directory creation failure
+  }
+}
+
+ensureDataDirExists();
+
+const RBAC_STORE_PATH = path.join(DATA_DIR, ".portal_rbac_store.json");
+const SESSION_KEY_PATH = path.join(DATA_DIR, ".portal_session_key");
 
 function loadOrCreateSessionSigningKey(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
@@ -110,6 +163,7 @@ function loadOrCreateSessionSigningKey(): string {
       const existing = fs.readFileSync(SESSION_KEY_PATH, "utf8").trim();
       if (existing.length >= 32) return existing;
     }
+    ensureDataDirExists();
     const generated = crypto.randomBytes(32).toString("hex");
     fs.writeFileSync(SESSION_KEY_PATH, generated, { encoding: "utf8", mode: 0o600 });
     return generated;
@@ -123,10 +177,13 @@ const SESSION_SIGNING_KEY = loadOrCreateSessionSigningKey();
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const revokedTokenIds = new Set<string>();
 
+const MAX_ACTIVITY_LOGS = 500;
+
 const state: PersistedRbacState = {
   users: [],
   assignments: [],
   issueRequests: [],
+  activityLogs: [],
   settings: {
     adminTelegramChatId: "",
     botUsername: "",
@@ -189,6 +246,9 @@ function loadStoreFromDisk(): void {
     if (Array.isArray(parsed.issueRequests)) {
       state.issueRequests = parsed.issueRequests;
     }
+    if (Array.isArray(parsed.activityLogs)) {
+      state.activityLogs = parsed.activityLogs.slice(0, MAX_ACTIVITY_LOGS);
+    }
     if (parsed.settings && typeof parsed.settings === "object") {
       state.settings = {
         adminTelegramChatId: String(parsed.settings.adminTelegramChatId || ""),
@@ -202,6 +262,7 @@ function loadStoreFromDisk(): void {
 
 function saveStoreToDisk(): void {
   try {
+    ensureDataDirExists();
     fs.writeFileSync(RBAC_STORE_PATH, JSON.stringify(state, null, 2), "utf8");
   } catch {
     // non-fatal save failure
@@ -218,6 +279,16 @@ function getNormalizedEnvAdminPasscode(): string {
       (raw.startsWith("'") && raw.endsWith("'")))
   ) {
     raw = raw.slice(1, -1).trim();
+  }
+  const upper = raw.toUpperCase();
+  if (
+    !raw ||
+    upper === "MY_ADMIN_PASSCODE" ||
+    upper === "YOUR_ADMIN_PASSCODE" ||
+    upper === "CHANGE_ME" ||
+    upper === "PLACEHOLDER"
+  ) {
+    return "";
   }
   return raw;
 }
@@ -555,14 +626,16 @@ export function updateUserDetails(
   return sanitizeUser(user);
 }
 
-export function deleteContributorUser(userId: string): void {
+export function deleteContributorUser(userId: string): SafePortalUser {
   const idx = state.users.findIndex((u) => u.id === userId);
   if (idx === -1) throw new Error("User not found.");
   if (state.users[idx].role === "admin") {
     throw new Error("Cannot delete Admin account.");
   }
+  const removed = sanitizeUser(state.users[idx]);
   state.users.splice(idx, 1);
   saveStoreToDisk();
+  return removed;
 }
 
 // =========================================================================
@@ -748,11 +821,27 @@ export function markAssignmentCompleted(args: {
   return target;
 }
 
-export function removeAssignmentByAdmin(assignmentId: string): void {
+export function removeAssignmentByAdmin(assignmentId: string): TopicAssignment {
   const idx = state.assignments.findIndex((a) => a.id === assignmentId);
   if (idx === -1) throw new Error("Assignment not found.");
-  state.assignments.splice(idx, 1);
+  const [removed] = state.assignments.splice(idx, 1);
   saveStoreToDisk();
+  return removed;
+}
+
+export function removeAssignmentForUser(
+  assignmentId: string,
+  requester: SafePortalUser
+): TopicAssignment {
+  const idx = state.assignments.findIndex((a) => a.id === assignmentId);
+  if (idx === -1) throw new Error("Chapter assignment not found.");
+  const target = state.assignments[idx];
+  if (requester.role !== "admin" && target.userId !== requester.id) {
+    throw new Error("You can only delete your own chapter assignments.");
+  }
+  const [removed] = state.assignments.splice(idx, 1);
+  saveStoreToDisk();
+  return removed;
 }
 
 export function reopenAssignmentByAdmin(assignmentId: string): TopicAssignment {
@@ -915,3 +1004,45 @@ export function updatePortalSettings(updates: Partial<PortalSettings>): PortalSe
   saveStoreToDisk();
   return { ...state.settings };
 }
+
+// =========================================================================
+// LIVE ACTIVITY LOG (PERSISTED AUDIT TRAIL FOR ADMIN PANEL)
+// =========================================================================
+
+export function recordActivityLog(args: {
+  user: Pick<SafePortalUser, "id" | "username" | "displayName" | "role">;
+  action: ActivityLogAction;
+  summary: string;
+  chapter?: string;
+  details?: string;
+}): ActivityLogEntry {
+  const entry: ActivityLogEntry = {
+    id: `act_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+    timestamp: new Date().toISOString(),
+    userId: args.user.id,
+    username: args.user.username,
+    displayName: args.user.displayName,
+    role: args.user.role,
+    action: args.action,
+    summary: String(args.summary || "").trim().slice(0, 260),
+    chapter: args.chapter ? String(args.chapter).trim().slice(0, 120) : undefined,
+    details: args.details ? String(args.details).trim().slice(0, 400) : undefined,
+  };
+
+  state.activityLogs.unshift(entry);
+  if (state.activityLogs.length > MAX_ACTIVITY_LOGS) {
+    state.activityLogs.length = MAX_ACTIVITY_LOGS;
+  }
+  saveStoreToDisk();
+  return entry;
+}
+
+export function listActivityLogs(limit = 300): ActivityLogEntry[] {
+  return state.activityLogs.slice(0, Math.max(1, Math.min(MAX_ACTIVITY_LOGS, limit)));
+}
+
+export function clearActivityLogs(): void {
+  state.activityLogs = [];
+  saveStoreToDisk();
+}
+

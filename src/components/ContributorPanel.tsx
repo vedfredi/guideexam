@@ -4,6 +4,7 @@ import {
   BookOpen,
   CheckCircle2,
   FolderPlus,
+  Trash2,
 } from "lucide-react";
 import {
   APPROVED_TOPICS,
@@ -26,6 +27,7 @@ interface ContributorPanelProps {
   selectedAssignmentId: string;
   defaultTargetSetSize: number;
   onSelectAssignment: (assignment: TopicAssignment) => void;
+  onAssignmentDeleted?: (deletedId: string) => void;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onRefreshMe: () => Promise<void>;
 }
@@ -38,6 +40,7 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
   selectedAssignmentId,
   defaultTargetSetSize,
   onSelectAssignment,
+  onAssignmentDeleted,
   authFetch,
   onRefreshMe,
 }) => {
@@ -116,6 +119,40 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
       );
     } finally {
       setCreatingChapter(false);
+    }
+  };
+
+  const [deletingAssignmentId, setDeletingAssignmentId] = useState<string | null>(
+    null
+  );
+
+  const handleDeleteChapter = async (
+    e: React.MouseEvent,
+    assignment: TopicAssignment
+  ) => {
+    e.stopPropagation();
+    setPanelFeedback(null);
+    setPanelError(null);
+    setDeletingAssignmentId(assignment.id);
+    try {
+      const res = await authFetch(`/api/assignments/${assignment.id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not delete chapter.");
+      }
+      setPanelFeedback(
+        `Deleted chapter "${assignment.topic}" (${assignment.difficultyMode} · ${assignment.targetSetSize} Qs).`
+      );
+      onAssignmentDeleted?.(assignment.id);
+      await onRefreshMe();
+    } catch (err: unknown) {
+      setPanelError(
+        err instanceof Error ? err.message : "Could not delete chapter."
+      );
+    } finally {
+      setDeletingAssignmentId(null);
     }
   };
 
@@ -199,24 +236,49 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {activeAssignments.map((a) => {
                 const isSelected = a.id === selectedAssignmentId;
+                const isDeleting = deletingAssignmentId === a.id;
                 return (
-                  <button
+                  <div
                     key={a.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => onSelectAssignment(a)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectAssignment(a);
+                      }
+                    }}
                     className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
                       isSelected
                         ? "border-slate-900 bg-slate-900 text-white"
                         : "border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-900"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold">{a.topic}</span>
-                      {isSelected && (
-                        <span className="text-[10px] font-mono uppercase opacity-80">
-                          Selected
-                        </span>
-                      )}
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-bold leading-snug">
+                        {a.topic}
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isSelected && (
+                          <span className="text-[10px] font-mono uppercase opacity-80">
+                            Selected
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={(e) => handleDeleteChapter(e, a)}
+                          title={`Delete chapter "${a.topic}"`}
+                          className={`p-1 rounded transition-colors cursor-pointer disabled:opacity-40 ${
+                            isSelected
+                              ? "text-slate-300 hover:text-red-300 hover:bg-white/10"
+                              : "text-slate-400 hover:text-red-600 hover:bg-red-50"
+                          }`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <div
                       className={`text-[11px] font-mono mt-1 ${
@@ -226,7 +288,7 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
                       {a.difficultyMode} · Fixed {a.targetSetSize} Qs ·{" "}
                       {a.languageMode}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
