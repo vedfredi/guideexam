@@ -41,14 +41,22 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
   authFetch,
   onRefreshMe,
 }) => {
-  // Create / Self-Assign Chapter state
-  const [newTopic, setNewTopic] = useState<ApprovedTopic>("Kinematics");
+  // Create / Bulk Self-Assign Chapters state
+  const [selectedTopics, setSelectedTopics] = useState<ApprovedTopic[]>([
+    "Kinematics",
+  ]);
   const [newDiff, setNewDiff] = useState<DifficultyMode>("Easy");
   const [newLang, setNewLang] = useState<LanguageMode>("en");
   const [newTargetSize, setNewTargetSize] = useState<string>(
     String(defaultTargetSetSize || 20)
   );
   const [creatingChapter, setCreatingChapter] = useState(false);
+
+  const toggleTopic = (topic: ApprovedTopic) => {
+    setSelectedTopics((prev) =>
+      prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic]
+    );
+  };
 
   // Chapter Gone Wrong issue request state
   const [showIssueForm, setShowIssueForm] = useState(false);
@@ -63,8 +71,12 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
   const [panelFeedback, setPanelFeedback] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
 
-  const handleCreateChapter = async (e: React.FormEvent) => {
+  const handleBulkCreateChapters = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (selectedTopics.length === 0) {
+      setPanelError("Select at least one Physics chapter to add.");
+      return;
+    }
     setPanelFeedback(null);
     setPanelError(null);
     setCreatingChapter(true);
@@ -73,11 +85,11 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
         1,
         Math.min(200, parseInt(newTargetSize, 10) || defaultTargetSetSize || 20)
       );
-      const res = await authFetch("/api/assignments", {
+      const res = await authFetch("/api/assignments/bulk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          topic: newTopic,
+          topics: selectedTopics,
           difficultyMode: newDiff,
           languageMode: newLang,
           targetSetSize: targetQty,
@@ -85,18 +97,22 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Could not create/assign chapter.");
+        throw new Error(data.error || "Could not assign selected chapters.");
       }
+      const skippedMsg =
+        Array.isArray(data.skipped) && data.skipped.length > 0
+          ? ` (${data.skipped.length} already active skipped.)`
+          : "";
       setPanelFeedback(
-        `Added chapter "${data.assignment.topic}" (${data.assignment.difficultyMode} · Fixed ${data.assignment.targetSetSize} Questions). Upload PDFs/images until all ${data.assignment.targetSetSize} questions are collected to generate your Excel + ZIP.`
+        `Added ${data.createdCount} chapter(s) (${newDiff} · Fixed ${targetQty} Questions each).${skippedMsg} Select a chapter on the left and upload PDFs/images until all ${targetQty} questions are collected.`
       );
       await onRefreshMe();
-      if (data.assignment) {
-        onSelectAssignment(data.assignment as TopicAssignment);
+      if (Array.isArray(data.assignments) && data.assignments.length > 0) {
+        onSelectAssignment(data.assignments[0] as TopicAssignment);
       }
     } catch (err: unknown) {
       setPanelError(
-        err instanceof Error ? err.message : "Could not assign chapter."
+        err instanceof Error ? err.message : "Could not assign chapters."
       );
     } finally {
       setCreatingChapter(false);
@@ -237,41 +253,88 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
           )}
         </section>
 
-        {/* Right 5 cols: Create / Assign Chapter Card (Portal-Only Gemini/OpenAI) */}
+        {/* Right 5 cols: Create / Bulk Assign Chapters Card (Portal-Only Gemini/OpenAI) */}
         <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <FolderPlus className="w-4 h-4 text-slate-800" />
               <h2 className="text-sm font-bold text-slate-900 font-display">
-                Create / Assign Chapter
+                Create / Bulk Assign Chapters
               </h2>
             </div>
             <span className="text-[11px] font-mono text-slate-500">
-              Fixed Q-Count Lock
+              {selectedTopics.length} / {APPROVED_TOPICS.length} Selected
             </span>
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            Pick a chapter and fixed question count. Extraction strictly stays
-            on your chosen chapter, and files only generate once all assigned
-            questions are collected.
+            Pick one or multiple chapters and a fixed question count. Extraction
+            strictly stays on the selected chapter and files only generate once
+            all assigned questions are collected.
           </p>
 
           <form
-            onSubmit={handleCreateChapter}
+            onSubmit={handleBulkCreateChapters}
             className="flex flex-col gap-2.5"
           >
-            <select
-              value={newTopic}
-              onChange={(e) => setNewTopic(e.target.value as ApprovedTopic)}
-              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
-            >
-              {APPROVED_TOPICS.map((t, idx) => (
-                <option key={t} value={t}>
-                  {idx + 1}. {t}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSelectedTopics([...APPROVED_TOPICS])}
+                className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                All (20)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedTopics(APPROVED_TOPICS.slice(0, 10))
+                }
+                className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                Class 11
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedTopics(APPROVED_TOPICS.slice(10))}
+                className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                Class 12
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedTopics([])}
+                className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+
+            <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg bg-slate-50 p-1.5 grid grid-cols-1 sm:grid-cols-2 gap-1">
+              {APPROVED_TOPICS.map((t, idx) => {
+                const checked = selectedTopics.includes(t);
+                return (
+                  <label
+                    key={t}
+                    className={`flex items-center gap-1.5 px-2 py-1 rounded text-[11px] cursor-pointer transition-colors ${
+                      checked
+                        ? "bg-slate-900 text-white font-medium"
+                        : "text-slate-700 hover:bg-slate-200/70"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleTopic(t)}
+                      className="accent-slate-900 cursor-pointer"
+                    />
+                    <span className="truncate">
+                      {idx + 1}. {t}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
 
             <div className="grid grid-cols-3 gap-2">
               <select
@@ -298,7 +361,7 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
                 max={200}
                 value={newTargetSize}
                 onChange={(e) => setNewTargetSize(e.target.value)}
-                title="Fixed number of questions required before file generation"
+                title="Fixed number of questions required per chapter before file generation"
                 placeholder="Qs (e.g. 20)"
                 className="px-2 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
               />
@@ -306,14 +369,16 @@ export const ContributorPanel: React.FC<ContributorPanelProps> = ({
 
             <button
               type="submit"
-              disabled={creatingChapter}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg cursor-pointer"
+              disabled={creatingChapter || selectedTopics.length === 0}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg cursor-pointer"
             >
               <FolderPlus className="w-3.5 h-3.5" />
               <span>
                 {creatingChapter
-                  ? "Adding Chapter..."
-                  : `Add Chapter (Fixed ${newTargetSize || 20} Qs)`}
+                  ? "Adding Chapters..."
+                  : `Add ${selectedTopics.length} Chapter${
+                      selectedTopics.length === 1 ? "" : "s"
+                    } (Fixed ${newTargetSize || 20} Qs Each)`}
               </span>
             </button>
           </form>

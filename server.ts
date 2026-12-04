@@ -25,6 +25,7 @@ import {
   authenticateUser,
   ChapterIssueRequest,
   claimFirstRunAdmin,
+  createBulkTopicAssignments,
   createContributorUser,
   createIssueRequest,
   createTopicAssignment,
@@ -2829,6 +2830,107 @@ async function startServer() {
       });
 
       res.status(201).json({ ok: true, assignment });
+    } catch (error: unknown) {
+      res.status(400).json({ error: formatCleanApiError(error) });
+    }
+  });
+
+  // POST /api/admin/assignments/bulk — Admin bulk-assigns multiple chapters to one or more contributors
+  app.post(
+    "/api/admin/assignments/bulk",
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res) => {
+      try {
+        const {
+          userId,
+          userIds,
+          topics,
+          difficultyMode,
+          languageMode,
+          targetSetSize,
+        } = req.body as {
+          userId?: string;
+          userIds?: string[];
+          topics?: ApprovedTopic[];
+          difficultyMode?: DifficultyMode;
+          languageMode?: "en" | "en+hi";
+          targetSetSize?: number;
+        };
+
+        const resolvedUserIds =
+          Array.isArray(userIds) && userIds.length > 0
+            ? userIds
+            : userId
+            ? [userId]
+            : [];
+
+        const result = createBulkTopicAssignments({
+          userIds: resolvedUserIds,
+          topics: Array.isArray(topics) ? topics : [],
+          difficultyMode: difficultyMode || "Easy",
+          languageMode: languageMode || "en",
+          targetSetSize: Math.max(
+            1,
+            Math.min(
+              200,
+              Math.round(Number(targetSetSize) || adminSetRules.targetSetSize)
+            )
+          ),
+          assignedBy: req.authUser!.username,
+        });
+
+        res.status(201).json({
+          ok: true,
+          assignments: result.created,
+          createdCount: result.created.length,
+          skipped: result.skipped,
+        });
+      } catch (error: unknown) {
+        res.status(400).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // POST /api/assignments/bulk — Contributors bulk-assign multiple chapters to themselves (Admin can pass userIds)
+  app.post("/api/assignments/bulk", requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const { userIds, topics, difficultyMode, languageMode, targetSetSize } =
+        req.body as {
+          userIds?: string[];
+          topics?: ApprovedTopic[];
+          difficultyMode?: DifficultyMode;
+          languageMode?: "en" | "en+hi";
+          targetSetSize?: number;
+        };
+
+      const targetUserIds =
+        user.role === "admin" && Array.isArray(userIds) && userIds.length > 0
+          ? userIds
+          : [user.id];
+
+      const result = createBulkTopicAssignments({
+        userIds: targetUserIds,
+        topics: Array.isArray(topics) ? topics : [],
+        difficultyMode: difficultyMode || "Easy",
+        languageMode: languageMode || "en",
+        targetSetSize: Math.max(
+          1,
+          Math.min(
+            200,
+            Math.round(Number(targetSetSize) || adminSetRules.targetSetSize)
+          )
+        ),
+        assignedBy: user.username,
+      });
+
+      res.status(201).json({
+        ok: true,
+        assignments: result.created,
+        createdCount: result.created.length,
+        skipped: result.skipped,
+      });
     } catch (error: unknown) {
       res.status(400).json({ error: formatCleanApiError(error) });
     }

@@ -635,6 +635,83 @@ export function createTopicAssignment(args: {
   return assignment;
 }
 
+export function createBulkTopicAssignments(args: {
+  userIds: string[];
+  topics: ApprovedTopic[];
+  difficultyMode: DifficultyMode;
+  languageMode: "en" | "en+hi";
+  targetSetSize: number;
+  assignedBy: string;
+}): { created: TopicAssignment[]; skipped: string[] } {
+  const uniqueUserIds = Array.from(
+    new Set(args.userIds.map((id) => String(id).trim()).filter(Boolean))
+  );
+  if (uniqueUserIds.length === 0) {
+    throw new Error("Select at least one contributor.");
+  }
+
+  const validTopics = Array.from(new Set(args.topics)).filter((t) =>
+    APPROVED_TOPICS.includes(t)
+  );
+  if (validTopics.length === 0) {
+    throw new Error("Select at least one valid JEE Main Physics chapter.");
+  }
+
+  const targetSize = Math.max(
+    1,
+    Math.min(200, Math.round(args.targetSetSize || 20))
+  );
+  const diffMode: DifficultyMode = args.difficultyMode || "Easy";
+  const langMode: "en" | "en+hi" = args.languageMode || "en";
+
+  const created: TopicAssignment[] = [];
+  const skipped: string[] = [];
+
+  for (const uid of uniqueUserIds) {
+    const user = state.users.find((u) => u.id === uid && u.active);
+    if (!user) continue;
+
+    for (const topic of validTopics) {
+      const duplicate = state.assignments.find(
+        (a) =>
+          a.userId === user.id &&
+          a.topic === topic &&
+          a.difficultyMode === diffMode &&
+          a.status === "assigned"
+      );
+      if (duplicate) {
+        skipped.push(`${topic} (${user.displayName})`);
+        continue;
+      }
+
+      const assignment: TopicAssignment = {
+        id: `asgn_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        topic,
+        difficultyMode: diffMode,
+        languageMode: langMode,
+        targetSetSize: targetSize,
+        status: "assigned",
+        assignedAt: new Date().toISOString(),
+        assignedBy: args.assignedBy,
+      };
+      state.assignments.unshift(assignment);
+      created.push(assignment);
+    }
+  }
+
+  if (created.length === 0) {
+    throw new Error(
+      "All selected chapters are already actively assigned with the same difficulty."
+    );
+  }
+
+  saveStoreToDisk();
+  return { created, skipped };
+}
+
 export function markAssignmentCompleted(args: {
   userId: string;
   assignmentId?: string;

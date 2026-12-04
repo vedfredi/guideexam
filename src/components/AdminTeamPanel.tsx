@@ -45,15 +45,25 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
   const [newPassword, setNewPassword] = useState("");
   const [creatingUser, setCreatingUser] = useState(false);
 
-  // Assign chapter state
-  const [assignUserId, setAssignUserId] = useState(contributors[0]?.id || "");
-  const [assignTopic, setAssignTopic] = useState<ApprovedTopic>("Kinematics");
+  // Bulk assign chapters state
+  const [assignUserId, setAssignUserId] = useState<string>(
+    contributors[0]?.id || ""
+  );
+  const [selectedTopics, setSelectedTopics] = useState<ApprovedTopic[]>([
+    "Kinematics",
+  ]);
   const [assignDiff, setAssignDiff] = useState<DifficultyMode>("Easy");
   const [assignLang, setAssignLang] = useState<LanguageMode>("en");
   const [assignSize, setAssignSize] = useState<string>(
     String(defaultTargetSetSize)
   );
   const [assigning, setAssigning] = useState(false);
+
+  const toggleTopic = (topic: ApprovedTopic) => {
+    setSelectedTopics((prev) =>
+      prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic]
+    );
+  };
 
   // Resolve issue request state
   const [resolveNotes, setResolveNotes] = useState<Record<string, string>>({});
@@ -113,39 +123,52 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
     }
   };
 
-  const handleAssignTopic = async (e: React.FormEvent) => {
+  const handleBulkAssignTopics = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetUid = assignUserId || contributors[0]?.id;
-    if (!targetUid) {
-      setError("Create a contributor account first before assigning a chapter.");
+    if (contributors.length === 0) {
+      setError("Create a contributor account first before assigning chapters.");
       return;
     }
+    if (selectedTopics.length === 0) {
+      setError("Select at least one Physics chapter to assign.");
+      return;
+    }
+    const targetUserIds =
+      assignUserId === "__ALL__"
+        ? contributors.map((c) => c.id)
+        : [assignUserId || contributors[0].id];
+
     setNotice(null);
     setError(null);
     setAssigning(true);
     try {
-      const res = await authFetch("/api/admin/assignments", {
+      const targetQty = Math.max(
+        1,
+        Math.min(200, parseInt(assignSize, 10) || defaultTargetSetSize)
+      );
+      const res = await authFetch("/api/admin/assignments/bulk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          userId: targetUid,
-          topic: assignTopic,
+          userIds: targetUserIds,
+          topics: selectedTopics,
           difficultyMode: assignDiff,
           languageMode: assignLang,
-          targetSetSize: Math.max(
-            1,
-            Math.min(200, parseInt(assignSize, 10) || defaultTargetSetSize)
-          ),
+          targetSetSize: targetQty,
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to assign chapter.");
+      if (!res.ok) throw new Error(data.error || "Failed to assign chapters.");
+      const skippedMsg =
+        Array.isArray(data.skipped) && data.skipped.length > 0
+          ? ` (${data.skipped.length} already active skipped.)`
+          : "";
       setNotice(
-        `Assigned "${data.assignment.topic}" (${data.assignment.difficultyMode} · Fixed ${data.assignment.targetSetSize} Qs) to ${data.assignment.displayName}.`
+        `Bulk assigned ${data.createdCount} chapter(s) (${assignDiff} · Fixed ${targetQty} Qs each).${skippedMsg}`
       );
       await onRefreshAdminData();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Assignment failed.");
+      setError(err instanceof Error ? err.message : "Bulk assignment failed.");
     } finally {
       setAssigning(false);
     }
@@ -319,23 +342,26 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
           </form>
         </section>
 
-        {/* 2. Assign Chapter / Topic to Contributor */}
+        {/* 2. Bulk Assign Chapters / Topics to Contributor(s) */}
         <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3.5">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-slate-700" />
-              <span>Assign Chapter to User</span>
+              <span>Bulk Assign Chapters</span>
             </h2>
             <span className="text-[11px] font-mono text-slate-500">
-              Fixed Q-Count · Auto-Removes When Done
+              {selectedTopics.length} / {APPROVED_TOPICS.length} Selected
             </span>
           </div>
           <p className="text-xs text-slate-500">
-            Assigned chapters enforce the exact fixed question count before file
-            generation and strictly stay on the chosen chapter. Contributors can
-            also create chapters directly from their workspace.
+            Select one or multiple chapters (or all 20) and assign them in one
+            click. Each chapter strictly locks its fixed question count and
+            auto-removes when done.
           </p>
-          <form onSubmit={handleAssignTopic} className="flex flex-col gap-2.5">
+          <form
+            onSubmit={handleBulkAssignTopics}
+            className="flex flex-col gap-2.5"
+          >
             <select
               value={assignUserId || contributors[0]?.id || ""}
               onChange={(e) => setAssignUserId(e.target.value)}
@@ -344,25 +370,79 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
               {contributors.length === 0 ? (
                 <option value="">Create a contributor first...</option>
               ) : (
-                contributors.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.displayName} (@{u.username})
-                  </option>
-                ))
+                <>
+                  {contributors.length > 1 && (
+                    <option value="__ALL__">
+                      All Contributors ({contributors.length} users)
+                    </option>
+                  )}
+                  {contributors.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.displayName} (@{u.username})
+                    </option>
+                  ))}
+                </>
               )}
             </select>
 
-            <select
-              value={assignTopic}
-              onChange={(e) => setAssignTopic(e.target.value as ApprovedTopic)}
-              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
-            >
-              {APPROVED_TOPICS.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSelectedTopics([...APPROVED_TOPICS])}
+                className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                Select All (20)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedTopics(APPROVED_TOPICS.slice(0, 10))
+                }
+                className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                Class 11 (1–10)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedTopics(APPROVED_TOPICS.slice(10))}
+                className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+              >
+                Class 12 (11–20)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedTopics([])}
+                className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+
+            <div className="max-h-44 overflow-y-auto border border-slate-200 rounded-lg bg-slate-50 p-2 grid grid-cols-1 sm:grid-cols-2 gap-1">
+              {APPROVED_TOPICS.map((t, idx) => {
+                const checked = selectedTopics.includes(t);
+                return (
+                  <label
+                    key={t}
+                    className={`flex items-center gap-2 px-2 py-1 rounded text-[11px] cursor-pointer transition-colors ${
+                      checked
+                        ? "bg-slate-900 text-white font-medium"
+                        : "text-slate-700 hover:bg-slate-200/70"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleTopic(t)}
+                      className="accent-slate-900 cursor-pointer"
+                    />
+                    <span className="truncate">
+                      {idx + 1}. {t}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
 
             <div className="grid grid-cols-3 gap-2">
               <select
@@ -391,17 +471,27 @@ export const AdminTeamPanel: React.FC<AdminTeamPanelProps> = ({
                 max={200}
                 value={assignSize}
                 onChange={(e) => setAssignSize(e.target.value)}
-                title="Fixed number of questions required before file generation"
+                title="Fixed number of questions required per chapter before file generation"
                 className="px-2 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
               />
             </div>
 
             <button
               type="submit"
-              disabled={assigning || contributors.length === 0}
+              disabled={
+                assigning ||
+                contributors.length === 0 ||
+                selectedTopics.length === 0
+              }
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg cursor-pointer"
             >
-              <span>{assigning ? "Assigning..." : "Assign Chapter"}</span>
+              <span>
+                {assigning
+                  ? "Assigning Chapters..."
+                  : `Bulk Assign ${selectedTopics.length} Chapter${
+                      selectedTopics.length === 1 ? "" : "s"
+                    } (Fixed ${assignSize || defaultTargetSetSize} Qs Each)`}
+              </span>
             </button>
           </form>
         </section>
