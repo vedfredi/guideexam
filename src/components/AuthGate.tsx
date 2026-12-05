@@ -1,281 +1,95 @@
 import React, { useState } from "react";
-import { Eye, EyeOff, KeyRound, Lock, ShieldCheck, UserPlus } from "lucide-react";
-import { SafePortalUser } from "../types/portalAuth";
+import { signInWithPopup } from "firebase/auth";
+import { Database, Lock, ShieldCheck } from "lucide-react";
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL, googleProvider } from "../firebase";
 
 interface AuthGateProps {
-  needsAdminSetup: boolean;
-  envAdminPasscodeConfigured: boolean;
-  onAuthenticated: (token: string, user: SafePortalUser) => void;
+  authError?: string | null;
 }
 
-export const AuthGate: React.FC<AuthGateProps> = ({
-  needsAdminSetup,
-  envAdminPasscodeConfigured,
-  onAuthenticated,
-}) => {
-  const [username, setUsername] = useState("admin");
-  const [displayName, setDisplayName] = useState("Portal Admin");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
+export const AuthGate: React.FC<AuthGateProps> = ({ authError }) => {
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
 
-  const handleSetupAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setError(null);
-    if (password.length < 6) {
-      setError("Admin password must be at least 6 characters.");
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-    setSubmitting(true);
+    setLoading(true);
     try {
-      const res = await fetch("/api/auth/setup-admin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username,
-          displayName,
-          password,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not create Admin account.");
-      }
-      onAuthenticated(data.token, data.user);
+      await signInWithPopup(auth, googleProvider);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Setup failed.");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    if (!username.trim() || !password) {
-      setError("Please enter both username and password.");
-      return;
-    }
-    setSubmitting(true);
-    try {
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: username.trim(), password }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Invalid username or password.");
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Google sign-in was cancelled or blocked.";
+      if (msg.includes("popup-closed-by-user")) {
+        setError("Sign-in popup was closed. Click the button again to sign in.");
+      } else if (msg.includes("popup-blocked")) {
+        setError(
+          "Your browser blocked the sign-in popup. Please allow popups for this site and try again."
+        );
+      } else {
+        setError(msg);
       }
-      onAuthenticated(data.token, data.user);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Sign-in failed.");
     } finally {
-      setSubmitting(false);
+      setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-[#f8f9fa] flex flex-col items-center justify-center px-4 py-10 text-slate-900">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-7 flex flex-col gap-6">
-        <div className="flex flex-col gap-2">
-          <div className="inline-flex items-center gap-2 text-xs font-mono font-semibold text-slate-500 uppercase tracking-wider">
-            {needsAdminSetup ? (
-              <ShieldCheck className="w-4 h-4 text-slate-900" />
-            ) : (
-              <Lock className="w-4 h-4 text-slate-900" />
-            )}
-            <span>JEE Main Physics Ingestion Portal</span>
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-7 shadow-sm flex flex-col gap-5">
+        <div className="flex flex-col gap-1.5">
+          <div className="inline-flex items-center gap-2 text-xs font-mono font-semibold text-slate-600 uppercase tracking-wider">
+            <ShieldCheck className="w-4 h-4 text-slate-900" />
+            <span>JEE Physics Ingestion Portal</span>
           </div>
-          <h1 className="text-xl font-bold text-slate-900 font-display tracking-tight">
-            {needsAdminSetup
-              ? "First-Run Admin Setup"
-              : "Team & Admin Sign In"}
+          <h1 className="text-2xl font-bold text-slate-900 font-display tracking-tight">
+            Sign in with Google
           </h1>
-          <p className="text-xs text-slate-600 leading-relaxed">
-            {needsAdminSetup
-              ? "Claim your Admin account once to manage contributors, assign Physics topics, review chapter issue requests, and receive generated Excel + ZIP bundles."
-              : "Sign in with your Admin or Contributor account. Contributors work strictly on assigned chapters and cannot delete sets."}
+          <p className="text-xs text-slate-500 leading-relaxed">
+            Your team accounts, chapter assignments, live workspace drafts,
+            activity history, and generated{" "}
+            <code className="font-mono">.xlsx</code> +{" "}
+            <code className="font-mono">.zip</code> question sets are saved
+            permanently in Firebase Firestore.
           </p>
         </div>
 
-        {error && (
-          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
-            {error}
+        {(error || authError) && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 leading-relaxed">
+            {error || authError}
           </div>
         )}
 
-        {needsAdminSetup ? (
-          <form onSubmit={handleSetupAdmin} className="flex flex-col gap-3.5">
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Admin Username
-              </label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
-                required
-                className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-              />
-            </div>
+        <button
+          type="button"
+          onClick={() => void handleGoogleSignIn()}
+          disabled={loading}
+          className="inline-flex items-center justify-center gap-2.5 px-4 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
+        >
+          <Lock className="w-4 h-4" />
+          <span>
+            {loading ? "Signing in with Google..." : "Continue with Google"}
+          </span>
+        </button>
 
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Display Name
-              </label>
-              <input
-                type="text"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Portal Admin"
-                required
-                className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Choose Admin Password (min. 6 characters)
-              </label>
-              <div className="relative">
-                <input
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter a strong password"
-                  required
-                  minLength={6}
-                  className="w-full px-3 py-2 pr-9 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Confirm Password
-              </label>
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter password"
-                required
-                minLength={6}
-                className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="mt-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>
-                {submitting ? "Creating Admin..." : "Claim Admin Account"}
-              </span>
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={handleLogin} className="flex flex-col gap-3.5">
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Username
-              </label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin or contributor username"
-                autoComplete="username"
-                required
-                className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-semibold text-slate-700">
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  autoComplete="current-password"
-                  required
-                  className="w-full px-3 py-2 pr-9 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="mt-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4" />
-              <span>{submitting ? "Signing In..." : "Sign In"}</span>
-            </button>
-
-            {envAdminPasscodeConfigured && (
-              <p className="text-[11px] text-slate-500 text-center">
-                Admin login accepts username{" "}
-                <code className="font-mono text-slate-700">admin</code> with
-                either your saved password or{" "}
-                <code className="font-mono text-slate-700">ADMIN_PASSCODE</code>{" "}
-                from Settings &gt; Secrets.
-              </p>
-            )}
-          </form>
-        )}
-
-        <div className="pt-4 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
-          <div className="font-semibold text-slate-700">
-            Role Rules Enforced Automatically:
+        <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-[11px] text-slate-600 flex flex-col gap-1.5">
+          <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+            <Database className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Automatic Role &amp; Cloud Sync</span>
           </div>
           <p>
-            • <strong>Contributors</strong> can only add questions for assigned
-            chapters, cannot delete sets, and automatically share completed{" "}
-            <code className="font-mono">.xlsx</code> +{" "}
-            <code className="font-mono">.zip</code> bundles with Admin.
+            <strong>Portal Admin:</strong> Sign in with{" "}
+            <code className="font-mono text-slate-800">
+              {BOOTSTRAPPED_ADMIN_EMAIL}
+            </code>{" "}
+            (or any promoted Admin email) to manage team members, bulk-assign
+            chapters, and view all shared work.
           </p>
           <p>
-            • Completed chapters are automatically removed from the active list;
-            wrong chapters can be reported to Admin for reopening.
+            <strong>Team Contributors:</strong> Sign in with your Google account
+            to appear in the Admin Team Directory, work on assigned chapters,
+            and share completed sets instantly.
           </p>
         </div>
       </div>

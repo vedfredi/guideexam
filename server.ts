@@ -19,6 +19,8 @@ import {
   type DifficultyLevel,
   type DifficultyMode,
   EXCEL_HEADERS,
+  getSubjectForTopic,
+  MATHEMATICS_TOPIC_CODES,
   type QuestionRow,
 } from "./src/data/physicsPresets.ts";
 import {
@@ -53,6 +55,7 @@ import {
   resolveIssueRequest,
   revokeSessionToken,
   type SafePortalUser,
+  syncStoreFromDiskIfChanged,
   type TopicAssignment,
   updatePortalSettings,
   updateUserDetails,
@@ -169,6 +172,24 @@ interface GeneratedArchiveBundle {
   sharedAt?: string;
 }
 
+interface WorkspaceDraftEntry {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  assignmentId?: string;
+  topic: ApprovedTopic;
+  difficultyMode: DifficultyMode;
+  startId: string;
+  endId: string;
+  uniqueQuestionCount: number;
+  targetSetSize: number;
+  svgCount: number;
+  questions: QuestionRow[];
+  svgs: Record<string, string>;
+  updatedAt: string;
+}
+
 const dataDir = path.resolve(process.env.DATA_DIR?.trim() || __dirname);
 try {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -177,13 +198,16 @@ try {
 }
 
 const ARCHIVES_DISK_PATH = path.join(dataDir, ".generated_archives.json");
+const WORKSPACE_DRAFTS_DISK_PATH = path.join(dataDir, ".workspace_drafts.json");
 const MAX_GENERATED_ARCHIVES = 50;
+const MAX_WORKSPACE_DRAFTS = 60;
 
-// In-memory bounded Telegram inbox, Admin Set Rules, Accumulators & Generated Archives
+// In-memory bounded Telegram inbox, Admin Set Rules, Accumulators, Workspace Drafts & Generated Archives
 const telegramInbox: TelegramInboxItem[] = [];
 const chatConfigs = new Map<string, ChatTargetConfig>();
 const chatAccumulators = new Map<string, ActiveSetAccumulator>();
 const generatedArchives: GeneratedArchiveBundle[] = [];
+const workspaceDrafts: WorkspaceDraftEntry[] = [];
 const processedUpdateIds = new Set<number>();
 const runtimeAllowedTeam = new Map<string, TeamMemberEntry>();
 
@@ -193,9 +217,13 @@ const adminSetRules: AdminSetRules = {
   nextGlobalStartId: "Q001",
 };
 
+let lastArchivesMtimeMs = 0;
+let lastDraftsMtimeMs = 0;
+
 function loadArchivesFromDisk(): void {
   try {
     if (fs.existsSync(ARCHIVES_DISK_PATH)) {
+      const stat = fs.statSync(ARCHIVES_DISK_PATH);
       const raw = fs.readFileSync(ARCHIVES_DISK_PATH, "utf8");
       const parsed = JSON.parse(raw) as {
         adminSetRules?: Partial<AdminSetRules>;
@@ -227,33 +255,132 @@ function loadArchivesFromDisk(): void {
           ...parsed.archives.slice(0, MAX_GENERATED_ARCHIVES)
         );
       }
+      lastArchivesMtimeMs = stat.mtimeMs;
+    }
+  } catch (err: unknown) {
+    console.error("[server] Failed loading archives from disk:", err);
+  }
+}
+
+function syncArchivesFromDiskIfChanged(): void {
+  try {
+    if (!fs.existsSync(ARCHIVES_DISK_PATH)) return;
+    const stat = fs.statSync(ARCHIVES_DISK_PATH);
+    if (stat.mtimeMs > lastArchivesMtimeMs) {
+      loadArchivesFromDisk();
     }
   } catch {
-    // non-fatal disk cache read error
+    // non-fatal stat error
   }
 }
 
 function saveArchivesToDisk(): void {
   try {
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(
-      ARCHIVES_DISK_PATH,
-      JSON.stringify(
-        {
-          adminSetRules,
-          archives: generatedArchives.slice(0, MAX_GENERATED_ARCHIVES),
-        },
-        null,
-        2
-      ),
-      "utf8"
+    const serialized = JSON.stringify(
+      {
+        adminSetRules,
+        archives: generatedArchives.slice(0, MAX_GENERATED_ARCHIVES),
+      },
+      null,
+      2
     );
+    const tmpPath = `${ARCHIVES_DISK_PATH}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, "utf8");
+      fs.renameSync(tmpPath, ARCHIVES_DISK_PATH);
+    } catch {
+      fs.writeFileSync(ARCHIVES_DISK_PATH, serialized, "utf8");
+    }
+    try {
+      lastArchivesMtimeMs = fs.statSync(ARCHIVES_DISK_PATH).mtimeMs;
+    } catch {
+      // ignore stat failure
+    }
+  } catch (err: unknown) {
+    console.error("[server] Failed saving archives to disk:", err);
+  }
+}
+
+function loadWorkspaceDraftsFromDisk(): void {
+  try {
+    if (!fs.existsSync(WORKSPACE_DRAFTS_DISK_PATH)) return;
+    const stat = fs.statSync(WORKSPACE_DRAFTS_DISK_PATH);
+    const raw = fs.readFileSync(WORKSPACE_DRAFTS_DISK_PATH, "utf8");
+    const parsed = JSON.parse(raw) as { drafts?: WorkspaceDraftEntry[] };
+    if (Array.isArray(parsed.drafts)) {
+      workspaceDrafts.splice(
+        0,
+        workspaceDrafts.length,
+        ...parsed.drafts.slice(0, MAX_WORKSPACE_DRAFTS)
+      );
+    }
+    lastDraftsMtimeMs = stat.mtimeMs;
+  } catch (err: unknown) {
+    console.error("[server] Failed loading workspace drafts from disk:", err);
+  }
+}
+
+function syncWorkspaceDraftsFromDiskIfChanged(): void {
+  try {
+    if (!fs.existsSync(WORKSPACE_DRAFTS_DISK_PATH)) return;
+    const stat = fs.statSync(WORKSPACE_DRAFTS_DISK_PATH);
+    if (stat.mtimeMs > lastDraftsMtimeMs) {
+      loadWorkspaceDraftsFromDisk();
+    }
   } catch {
-    // non-fatal disk cache write error
+    // non-fatal stat error
+  }
+}
+
+function saveWorkspaceDraftsToDisk(): void {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const serialized = JSON.stringify(
+      { drafts: workspaceDrafts.slice(0, MAX_WORKSPACE_DRAFTS) },
+      null,
+      2
+    );
+    const tmpPath = `${WORKSPACE_DRAFTS_DISK_PATH}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, "utf8");
+      fs.renameSync(tmpPath, WORKSPACE_DRAFTS_DISK_PATH);
+    } catch {
+      fs.writeFileSync(WORKSPACE_DRAFTS_DISK_PATH, serialized, "utf8");
+    }
+    try {
+      lastDraftsMtimeMs = fs.statSync(WORKSPACE_DRAFTS_DISK_PATH).mtimeMs;
+    } catch {
+      // ignore stat failure
+    }
+  } catch (err: unknown) {
+    console.error("[server] Failed saving workspace drafts to disk:", err);
+  }
+}
+
+function clearWorkspaceDraftForUser(
+  userId: string,
+  assignmentId?: string,
+  topic?: ApprovedTopic
+): void {
+  syncWorkspaceDraftsFromDiskIfChanged();
+  const before = workspaceDrafts.length;
+  for (let i = workspaceDrafts.length - 1; i >= 0; i--) {
+    const d = workspaceDrafts[i];
+    if (d.userId !== userId) continue;
+    if (assignmentId && d.assignmentId === assignmentId) {
+      workspaceDrafts.splice(i, 1);
+    } else if (topic && d.topic === topic) {
+      workspaceDrafts.splice(i, 1);
+    }
+  }
+  if (workspaceDrafts.length !== before) {
+    saveWorkspaceDraftsToDisk();
   }
 }
 
 loadArchivesFromDisk();
+loadWorkspaceDraftsFromDisk();
 
 let teamRestrictEnabled = Boolean(
   process.env.TELEGRAM_ALLOWED_CHAT_IDS?.trim()
@@ -303,6 +430,90 @@ function matchApprovedTopicFuzzy(input: string): ApprovedTopic | undefined {
     (t) => t.toLowerCase() === lower || t.toLowerCase().includes(lower)
   );
   if (exactOrSub) return exactOrSub;
+  // Match official Mathematics work-order codes like MA-MCQ-01..MA-MCQ-14 (with optional E/M/H/X suffix)
+  for (const [mathTopic, code] of Object.entries(MATHEMATICS_TOPIC_CODES)) {
+    if (lower.includes(code.toLowerCase())) {
+      return mathTopic as ApprovedTopic;
+    }
+  }
+  // Mathematics fuzzy keywords
+  if (
+    lower.includes("sets") ||
+    lower.includes("relation") ||
+    lower.includes("function")
+  ) {
+    return "Sets, Relations and Functions";
+  }
+  if (lower.includes("complex") || lower.includes("quadratic")) {
+    return "Complex Numbers and Quadratic Equations";
+  }
+  if (
+    lower.includes("matrix") ||
+    lower.includes("matrices") ||
+    lower.includes("determinant")
+  ) {
+    return "Matrices and Determinants";
+  }
+  if (
+    lower.includes("permutation") ||
+    lower.includes("combination") ||
+    lower.includes("p&c") ||
+    lower.includes("pnc")
+  ) {
+    return "Permutations and Combinations";
+  }
+  if (lower.includes("binomial")) {
+    return "Binomial Theorem and its Simple Applications";
+  }
+  if (
+    lower.includes("sequence") ||
+    lower.includes("series") ||
+    lower.includes("progression")
+  ) {
+    return "Sequence and Series";
+  }
+  if (
+    lower.includes("limit") ||
+    lower.includes("continuity") ||
+    lower.includes("differentiab") ||
+    lower.includes("derivative")
+  ) {
+    return "Limit, Continuity and Differentiability";
+  }
+  if (lower.includes("integral") || lower.includes("integration")) {
+    return "Integral Calculus";
+  }
+  if (lower.includes("differential eq")) {
+    return "Differential Equations";
+  }
+  if (
+    lower.includes("coordinate") ||
+    lower.includes("straight line") ||
+    lower.includes("circle") ||
+    lower.includes("conic") ||
+    lower.includes("parabola") ||
+    lower.includes("ellipse") ||
+    lower.includes("hyperbola")
+  ) {
+    return "Coordinate Geometry";
+  }
+  if (
+    lower.includes("three dimensional") ||
+    lower.includes("3d geometry") ||
+    lower.includes("3-d")
+  ) {
+    return "Three Dimensional Geometry";
+  }
+  if (lower.includes("vector algebra") || lower.includes("vectors")) {
+    return "Vector Algebra";
+  }
+  if (lower.includes("statistic") || lower.includes("probabilit")) {
+    return "Statistics and Probability";
+  }
+  if (lower.includes("trigonometr")) {
+    return "Trigonometry";
+  }
+  // Physics fuzzy keywords
   if (
     lower.includes("kinatic") ||
     lower.includes("kinemat") ||
@@ -487,26 +698,56 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function safeParseJsonObject(raw: string): Record<string, unknown> {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return {};
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    const parsed = JSON.parse(unfenced);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    const firstBrace = unfenced.indexOf("{");
+    const lastBrace = unfenced.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        const sliced = unfenced.slice(firstBrace, lastBrace + 1);
+        const parsed = JSON.parse(sliced);
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        // fall through
+      }
+    }
+    throw new Error(
+      "AI response was cut off or returned malformed JSON. Please retry or split the PDF into smaller batches."
+    );
+  }
+}
+
 async function generateContentWithRetry(
   ai: GoogleGenAI,
-  params: Omit<GenerateContentParameters, "model">
+  params: Omit<GenerateContentParameters, "model">,
+  options?: { preferredThinking?: ThinkingLevel }
 ): Promise<GenerateContentResponse> {
-  const attempts: Array<{ model: string; useLowThinking: boolean }> = [
-    { model: "gemini-4-hydrogen", useLowThinking: true },
-    { model: "gemini-3.1-flash-lite", useLowThinking: false },
-    { model: "gemini-4-hydrogen", useLowThinking: false },
-    { model: "gemini-3.1-flash-lite", useLowThinking: false },
+  const primaryThinking = options?.preferredThinking ?? ThinkingLevel.LOW;
+  const attempts: Array<{ model: string; thinking?: ThinkingLevel }> = [
+    { model: "gemini-4-hydrogen", thinking: primaryThinking },
+    { model: "gemini-4-hydrogen", thinking: ThinkingLevel.LOW },
+    { model: "gemini-3.1-flash-lite" },
+    { model: "gemini-4-hydrogen" },
   ];
 
   let lastError: unknown = null;
 
   for (let i = 0; i < attempts.length; i++) {
-    const { model, useLowThinking } = attempts[i];
+    const { model, thinking } = attempts[i];
     try {
       const config = {
         ...params.config,
-        ...(useLowThinking
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        ...(thinking
+          ? { thinkingConfig: { thinkingLevel: thinking } }
           : {}),
       };
       return await ai.models.generateContent({
@@ -531,6 +772,7 @@ async function callOpenAiExtract(args: {
   systemInstruction: string;
   userPrompt: string;
   files: Array<{ base64: string; mimeType: string; name?: string }>;
+  jsonShapeHint?: string;
 }): Promise<Record<string, unknown>> {
   const apiKey = normalizeEnvValue(process.env.OPENAI_API_KEY);
   if (isPlaceholderEnvValue(apiKey)) {
@@ -539,10 +781,14 @@ async function callOpenAiExtract(args: {
     );
   }
 
+  const shapeHint =
+    args.jsonShapeHint ||
+    'Return strictly a JSON object matching {"detectedTopic": "...", "questions": [...], "diagramSpecs": [{"filename": "...", "description": "..."}]}. Each question object MUST contain Question_ID, Difficulty, Language, Question, Option_A, Option_B, Option_C, Option_D, Correct_Ans, Explanation, Image_File, OptA_Image_File, OptB_Image_File, OptC_Image_File, OptD_Image_File, Explanation_Image_File, sourceRef, formulaNote.';
+
   const userContent: Array<Record<string, unknown>> = [
     {
       type: "text",
-      text: `${args.userPrompt}\n\nReturn strictly a JSON object matching {"questions": [...], "svgs": [{"filename": "...", "svgXml": "..."}]}. Each question object MUST contain Question_ID, Difficulty, Language, Question, Option_A, Option_B, Option_C, Option_D, Correct_Ans, Explanation, Image_File, OptA_Image_File, OptB_Image_File, OptC_Image_File, OptD_Image_File, Explanation_Image_File, sourceRef, formulaNote.`,
+      text: `${args.userPrompt}\n\n${shapeHint}`,
     },
   ];
 
@@ -575,6 +821,7 @@ async function callOpenAiExtract(args: {
     },
     body: JSON.stringify({
       model: "gpt-4o",
+      max_tokens: 16384,
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: args.systemInstruction },
@@ -595,7 +842,7 @@ async function callOpenAiExtract(args: {
   }
 
   const content = data.choices?.[0]?.message?.content?.trim() || "{}";
-  return JSON.parse(content);
+  return safeParseJsonObject(content);
 }
 
 async function callOpenAiGenerateSvg(args: {
@@ -623,14 +870,14 @@ async function callOpenAiGenerateSvg(args: {
         {
           role: "system",
           content:
-            'You are a technical physics SVG illustrator. Return strictly JSON: {"svgXml": "<svg ...>...</svg>"} with valid standalone SVG XML, soft card gradient backdrop, accurate physics symbols, and zero overlapping text.',
+            'You are a technical JEE Main Physics & Mathematics SVG illustrator. Return strictly JSON: {"svgXml": "<svg ...>...</svg>"} with valid standalone SVG XML, soft card gradient backdrop, accurate technical/mathematical symbols (axes, graphs, conics, shaded regions, vectors, Venn diagrams, circuits, rays, blocks), and zero overlapping text.',
         },
         {
           role: "user",
           content: `Generate a publication-grade standalone SVG diagram for "${
             args.filename
-          }". Physics Context: ${
-            args.questionContext || "JEE Main Physics"
+          }". Context: ${
+            args.questionContext || "JEE Main Physics / Mathematics"
           }. Diagram Instructions: ${args.prompt}`,
         },
       ],
@@ -672,20 +919,170 @@ function formatSeqId(prefix: string, num: number, pad: number): string {
   return `${prefix}${String(num).padStart(pad, "0")}`;
 }
 
+interface DiagramSpecItem {
+  filename: string;
+  description: string;
+  questionContext?: string;
+}
+
+function normalizeQuestionStemKey(q: Partial<QuestionRow>): string {
+  const stem = String(q.Question || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097f]+/g, "")
+    .slice(0, 90);
+  const lang = q.Language === "hi" ? "hi" : "en";
+  return `${lang}:${stem}`;
+}
+
+async function generateSvgsInBatches(args: {
+  specs: DiagramSpecItem[];
+  files: Array<{ base64: string; mimeType: string; name?: string }>;
+  provider: "gemini" | "openai";
+}): Promise<Array<{ filename: string; svgXml: string }>> {
+  if (args.specs.length === 0) return [];
+
+  const BATCH_SIZE = 5;
+  const batches: DiagramSpecItem[][] = [];
+  for (let i = 0; i < args.specs.length; i += BATCH_SIZE) {
+    batches.push(args.specs.slice(i, i + BATCH_SIZE));
+  }
+
+  const runBatch = async (
+    batch: DiagramSpecItem[]
+  ): Promise<Array<{ filename: string; svgXml: string }>> => {
+    const specListText = batch
+      .map(
+        (s, idx) =>
+          `${idx + 1}. Filename: "${s.filename}"\n   Figure description: ${
+            s.description
+          }${s.questionContext ? `\n   Question context: ${s.questionContext}` : ""}`
+      )
+      .join("\n\n");
+
+    const svgSystemPrompt = `You are a technical JEE Main Physics & Mathematics SVG illustrator.
+Generate clean, accurate, publication-grade standalone SVG diagrams matching the uploaded document figures and descriptions.
+Requirements for EVERY SVG:
+- Valid standalone XML: <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 380 220' width='380' height='220'>...</svg>
+- Soft shaded card backdrop (#ffffff to #f8fafc gradient, rounded rect rx='10', stroke='#cbd5e1') with unique namespaced IDs per filename inside <defs>
+- Accurate Physics & Mathematics graphics (coordinate axes with arrowheads, function curves, conics, shaded integration areas, geometric triangles/circles, 3D vectors/planes, Venn diagrams, probability trees, resistors, capacitors, inductors, batteries, vectors, rays, lenses, blocks, pulleys)
+- Crisp readable labels with ZERO overlapping text and ZERO disconnected lines/wires.`;
+
+    const svgUserPrompt = `Generate standalone SVG diagrams for ONLY these ${batch.length} diagram(s):\n\n${specListText}`;
+
+    const runGeminiBatch = async () => {
+      const ai = getAiClient();
+      const parts: Array<
+        | { text: string }
+        | { inlineData: { mimeType: string; data: string } }
+      > = [];
+      for (const f of args.files) {
+        parts.push({ inlineData: { mimeType: f.mimeType, data: f.base64 } });
+      }
+      parts.push({ text: svgUserPrompt });
+
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          contents: { parts },
+          config: {
+            systemInstruction: svgSystemPrompt,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                svgs: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      filename: { type: Type.STRING },
+                      svgXml: { type: Type.STRING },
+                    },
+                    required: ["filename", "svgXml"],
+                  },
+                },
+              },
+              required: ["svgs"],
+            },
+          },
+        },
+        { preferredThinking: ThinkingLevel.LOW }
+      );
+      const parsed = safeParseJsonObject(response.text ?? "{}");
+      return Array.isArray(parsed.svgs)
+        ? (parsed.svgs as Array<{ filename: string; svgXml: string }>)
+        : [];
+    };
+
+    const runOpenAiBatch = async () => {
+      const parsed = await callOpenAiExtract({
+        systemInstruction: svgSystemPrompt,
+        userPrompt: svgUserPrompt,
+        files: args.files,
+        jsonShapeHint:
+          'Return strictly JSON: {"svgs": [{"filename": "...", "svgXml": "<svg ...>...</svg>"}]}',
+      });
+      return Array.isArray(parsed.svgs)
+        ? (parsed.svgs as Array<{ filename: string; svgXml: string }>)
+        : [];
+    };
+
+    try {
+      if (args.provider === "openai") {
+        return await runOpenAiBatch();
+      }
+      return await runGeminiBatch();
+    } catch {
+      // Fallback to alternate provider if configured; never crash question extraction if an SVG batch fails
+      try {
+        if (args.provider === "gemini" && hasOpenAiKey()) {
+          return await runOpenAiBatch();
+        }
+        if (args.provider === "openai" && hasGeminiKey()) {
+          return await runGeminiBatch();
+        }
+      } catch {
+        // ignore secondary SVG batch error
+      }
+      return [];
+    }
+  };
+
+  // Run up to 3 SVG batches concurrently so 20-diagram PDFs finish quickly without hitting rate limits
+  const allSvgs: Array<{ filename: string; svgXml: string }> = [];
+  const CONCURRENCY = 3;
+  for (let i = 0; i < batches.length; i += CONCURRENCY) {
+    const chunk = batches.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(chunk.map((b) => runBatch(b)));
+    for (const r of results) {
+      for (const item of r) {
+        if (item?.filename && item?.svgXml) {
+          allSvgs.push(item);
+        }
+      }
+    }
+  }
+  return allSvgs;
+}
+
 async function runUniversalPhysicsExtraction(args: {
   files: Array<{ base64: string; mimeType: string; name?: string }>;
   rawText?: string;
+  course?: string;
+  subject?: string;
   topic: string;
   autoDetectTopic?: boolean;
   difficultyMode: string;
   languageMode: "en" | "en+hi";
   startId: string;
   provider: AiProviderChoice;
+  expectedCount?: number;
 }): Promise<{
   detectedTopic?: ApprovedTopic;
   questions: Array<Partial<QuestionRow>>;
   svgs: Array<{ filename: string; svgXml: string }>;
   usedProvider: "gemini" | "openai";
+  passesRun?: number;
 }> {
   const parsedStart = parseStartId(args.startId);
   const firstId = formatSeqId(
@@ -698,7 +1095,11 @@ async function runUniversalPhysicsExtraction(args: {
     parsedStart.num + 1,
     parsedStart.pad
   );
-  const maxCap = Math.max(adminSetRules.targetSetSize, 30);
+  const targetExpected = Math.max(
+    1,
+    Math.min(100, Math.round(args.expectedCount || adminSetRules.targetSetSize || 20))
+  );
+  const maxCap = Math.max(targetExpected, adminSetRules.targetSetSize, 30);
   const maxEndId = formatSeqId(
     parsedStart.prefix,
     parsedStart.num + maxCap - 1,
@@ -706,56 +1107,121 @@ async function runUniversalPhysicsExtraction(args: {
   );
 
   const isBilingual = args.languageMode === "en+hi";
+  const exactRequestedTopic = String(args.topic || "").trim().slice(0, 120);
+  const resolvedCourse = args.course?.trim().slice(0, 60) || "JEE Main";
+  const resolvedSubject =
+    args.subject?.trim().slice(0, 60) || getSubjectForTopic(exactRequestedTopic);
+  const enforceStrictDifficulty = (rawDiff: unknown): DifficultyLevel => {
+    if (
+      args.difficultyMode === "Easy" ||
+      args.difficultyMode === "Medium" ||
+      args.difficultyMode === "Hard"
+    ) {
+      return args.difficultyMode;
+    }
+    if (rawDiff === "Easy" || rawDiff === "Medium" || rawDiff === "Hard") {
+      return rawDiff;
+    }
+    return "Medium";
+  };
+
   const approvedTopicsListStr = APPROVED_TOPICS.map(
-    (t, i) => `${i + 1}. "${t}"`
+    (t, i) => `${i + 1}. "${t}" (${getSubjectForTopic(t)})`
   ).join(", ");
 
   const topicInstruction = args.autoDetectTopic
-    ? `Automatically classify the physics questions into the single best-matching topic from this exact 20-topic JEE Main list: [${approvedTopicsListStr}]. Set top-level "detectedTopic" and every row's "Topic" to that exact string.`
-    : `Strictly use "${args.topic}" (or set top-level "detectedTopic" to "${args.topic}").`;
+    ? `Automatically classify the questions into the single best-matching topic from this exact 34-chapter JEE Main Physics & Mathematics list: [${approvedTopicsListStr}]. Set top-level "detectedTopic" and every row's "Topic" to that exact string, and set "Subject" to "Mathematics" or "Physics" matching that chapter.`
+    : `STRICT LOCK: ALWAYS set top-level "detectedTopic" and EVERY row's "Topic" to the EXACT string "${exactRequestedTopic}". NEVER rename, guess, or change the chapter/topic, NEVER change "Course" from "${resolvedCourse}", and NEVER change "Subject" from "${resolvedSubject}".`;
 
-  const systemInstruction = `You are an expert JEE Main Physics content engineer, technical SVG illustrator, and Python automation developer.
-Convert the uploaded Physics MCQ document(s) or text into verified rows strictly adhering to the 21-column JEE Main Physics template:
-1. TAXONOMY:
-   - Course: always "JEE Main"
-   - Subject: always "Physics"
+  const difficultyInstruction =
+    args.difficultyMode === "Easy" ||
+    args.difficultyMode === "Medium" ||
+    args.difficultyMode === "Hard"
+      ? `STRICT LOCK: The operator chose "${args.difficultyMode}". EVERY SINGLE row MUST have Difficulty = "${args.difficultyMode}". Do NOT change or mix difficulties on your own.`
+      : `The operator explicitly chose "Mixed 20/60/20". Assign each question "Easy", "Medium", or "Hard" (aiming for ~20% Easy, 60% Medium, 20% Hard).`;
+
+  const hasMultiPageOrMultipleFiles =
+    args.files.length > 1 ||
+    args.files.some((f) => f.mimeType === "application/pdf");
+
+  // PHASE 1: Extract ALL questions from ALL pages cleanly (without bulky SVG XML inline so output never truncates!)
+  const phase1SystemInstruction = `You are an expert ${resolvedCourse} ${resolvedSubject} content engineer.
+Convert EVERY ${resolvedSubject} MCQ visible across ALL pages of the uploaded PDF(s), image(s), or text into verified rows strictly adhering to the 21-column ${resolvedCourse} ${resolvedSubject} template:
+1. COMPLETE & FAITHFUL EXTRACTION (CRITICAL — DO NOT MODIFY USER DATA):
+   - You MUST inspect EVERY SINGLE PAGE of every uploaded PDF and EVERY uploaded image from page 1 through the very last page.
+   - NEVER stop after Question 1 or Page 1! Extract ALL questions present in the document (up to ${maxCap} questions; expected around ${targetExpected} if present).
+   - Transcribe the original Question stem, numeric values, mathematical expressions, Option_A..Option_D, and original question number (sourceRef) FAITHFULLY as shown in the source. Do NOT rewrite, alter, or invent questions.
+   - Every distinct question MUST get its own unique sequential Question_ID starting from "${firstId}" and incrementing by +1 (${firstId}, ${secondId}, ..., up to ${maxEndId}). NEVER assign the same Question_ID to two different English questions.
+2. STRICT TAXONOMY LOCK (DO NOT OVERRIDE OPERATOR SELECTION):
+   - Course: always "${resolvedCourse}"
+   - Subject: ${args.autoDetectTopic ? '"Mathematics" for Mathematics chapters or "Physics" for Physics chapters' : `always "${resolvedSubject}"`}
    - Sub_Subject: always "" (empty string — NEVER write "None")
    - Topic: ${topicInstruction}
-2. DYNAMIC QUESTION_ID SEQUENCING & CAP:
-   - Start numbering strictly from "${firstId}" and increment sequentially by +1 (${firstId}, ${secondId}, ..., up to ${maxEndId}).
-   - Extract EVERY Physics MCQ visible in the uploaded image/PDF in order.
 3. LANGUAGE MODE (${isBilingual ? "Bilingual en + hi" : "en ONLY"}):
    - ${
      isBilingual
        ? `Output TWO consecutive rows for EVERY question sharing the EXACT same Question_ID: first row with Language = "en" (English), second row with Language = "hi" (accurate JEE Main Hindi translation with clean Unicode math). Both rows share the exact same Image_File / Opt*_Image_File filenames.`
        : `Output ONE row per question with Language = "en".`
    }
-4. DIFFICULTY RULES:
+4. STRICT DIFFICULTY LOCK:
    - Difficulty must be strictly "Easy", "Medium", or "Hard".
-   - Target Difficulty Mode is "${args.difficultyMode}". If "Easy", "Medium", or "Hard", tag all questions with that exact level. If "Mixed 20/60/20", distribute as 20% Easy, 60% Medium, and 20% Hard.
-5. CRITICAL DATABASE & FORMATTING CONSTRAINTS:
+   - ${difficultyInstruction}
+5. DATABASE & DIAGRAM SPEC RULES (DO NOT OUTPUT RAW <svg> XML HERE):
    - NEVER put raw <svg> or HTML markup inside Question, Option_A..Option_D, or Explanation.
-   - Keep Option_A..Option_D concise (strictly under 180 characters).
-   - If a question has a figure/circuit/graph, set Image_File to "<Question_ID>.svg" (e.g. "${firstId}.svg") and include the standalone SVG XML in the svgs array.
-   - If options A–D are diagrams, set Option_A..Option_D to short labels like "Circuit (A)".."Circuit (D)" (or "Graph (A)".."Graph (D)"), set OptA_Image_File..OptD_Image_File to "<Question_ID>_A.svg".."<Question_ID>_D.svg", and provide all 4 standalone SVGs in the svgs array.
-   - Use clean Unicode math notation (Ω, μ, π, Δ, ±, ×, −, °, √, superscripts ⁻⁶, ², ⁻¹, subscripts ₁, ₂).
-6. HYPER-REALISTIC SVG STANDARDS:
-   - Every SVG must be valid standalone XML (<svg xmlns='http://www.w3.org/2000/svg' viewBox='...' width='...' height='...'>...</svg>) with unique namespaced IDs inside <defs>, soft shaded card backdrop, accurate physics symbols, and zero text overlap.
-7. MANDATORY PHYSICS VERIFICATION:
-   - Solve every problem from first principles and verify Correct_Ans ("A", "B", "C", or "D"), sourceRef (original question number/code from the PDF/image), and formulaNote (key equation used).`;
+   - Keep Option_A..Option_D faithful and under 190 characters, and Explanation crisp & clear (3–5 lines with key formula/theorem + substitution/derivation + final answer).
+   - If a question has a figure/graph/curve/geometry/circuit/diagram, set Image_File to "<Question_ID>.svg" (e.g. "${firstId}.svg") AND add an entry to "diagramSpecs" with that exact filename and a concise 1–2 sentence visual description of the figure (axes, curves, shaded regions, components, labels, values, arrows).
+   - If options A–D are diagrams/graphs, set Option_A..Option_D to short labels like "Graph (A)".."Graph (D)" (or "Figure (A)".."Figure (D)"), set OptA_Image_File..OptD_Image_File to "<Question_ID>_A.svg".."<Question_ID>_D.svg", AND include all 4 entries in "diagramSpecs".
+   - If a question has NO figure, leave Image_File and Opt*_Image_File as "".
+   - Use clean Unicode math notation (∫, ∑, ∞, ∈, ∪, ∩, ≤, ≥, ≠, π, θ, Ω, μ, Δ, ±, ×, −, °, √, superscripts ⁻⁶, ², ³, ⁻¹, subscripts ₁, ₂).
+6. MANDATORY ${resolvedSubject.toUpperCase()} ANALYSIS & ANSWER KEY VERIFICATION:
+   - Independently analyze and solve every problem from first principles to give the exact verified Correct_Ans ("A", "B", "C", or "D"), original sourceRef (e.g. "Q1", "Q2", ... "Q20"), and formulaNote (key equation/theorem used).`;
 
   const topicPromptPhrase = args.autoDetectTopic
-    ? "auto-detecting the exact JEE Main Physics Topic from the 20 approved topics"
-    : `for topic "${args.topic}"`;
+    ? "auto-detecting the exact JEE Main Topic from the 34 approved Physics & Mathematics chapters"
+    : `for ${resolvedCourse} ${resolvedSubject} chapter "${exactRequestedTopic}"`;
 
-  const userPrompt =
-    args.rawText && args.rawText.trim()
-      ? `Extract, independently solve, and convert all JEE Main Physics MCQs from this source (${topicPromptPhrase}) starting at Question_ID "${firstId}" (Language mode: ${args.languageMode}, Difficulty mode: ${args.difficultyMode}):\n\n${args.rawText}`
-      : `Extract, independently solve, and convert all JEE Main Physics MCQs visible in the uploaded file(s) (${topicPromptPhrase}) starting at Question_ID "${firstId}" (Language mode: ${args.languageMode}, Difficulty mode: ${args.difficultyMode}). Recreate every figure, circuit, apparatus, or graph as a publication-grade standalone SVG.`;
+  const buildPhase1Prompt = (
+    passStartId: string,
+    alreadyExtracted: Array<Partial<QuestionRow>>
+  ): string => {
+    if (alreadyExtracted.length === 0) {
+      if (args.rawText && args.rawText.trim()) {
+        return `Extract, independently solve, and convert ALL JEE Main ${resolvedSubject} MCQs from this source (${topicPromptPhrase}) starting at Question_ID "${passStartId}" (Language mode: ${args.languageMode}, Difficulty mode: ${args.difficultyMode}). Do not omit any question:\n\n${args.rawText}`;
+      }
+      return `Scan EVERY SINGLE PAGE of the uploaded file(s) from page 1 to the last page. Extract, independently solve, and convert ALL JEE Main ${resolvedSubject} MCQs visible anywhere in the file(s) (${topicPromptPhrase}) starting at Question_ID "${passStartId}" (Language mode: ${args.languageMode}, Difficulty mode: ${args.difficultyMode}). Target expected questions: up to ${targetExpected}. Include diagramSpecs for every figure/graph/diagram.`;
+    }
 
-  const resolveDetectedTopic = (rawDetected?: unknown, firstQTopic?: unknown): ApprovedTopic => {
+    const doneSummary = alreadyExtracted
+      .filter((q) => q.Language !== "hi")
+      .map(
+        (q, i) =>
+          `${i + 1}. [${q.sourceRef || q.Question_ID || `Item ${i + 1}`}] ${String(
+            q.Question || ""
+          )
+            .replace(/\s+/g, " ")
+            .slice(0, 95)}`
+      )
+      .join("\n");
+
+    return `CONTINUATION PASS: You previously extracted ONLY ${
+      alreadyExtracted.filter((q) => q.Language !== "hi").length
+    } question(s) from the uploaded document(s), listed below:
+${doneSummary}
+
+NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extract EVERY REMAINING ${resolvedSubject} MCQ that is NOT listed above!
+- Continue Question_ID numbering strictly from "${passStartId}" (+1 for each new question).
+- Do NOT repeat any question already listed above.
+- Include diagramSpecs for any figure/graph/diagram on the remaining questions.
+- If there are genuinely NO more unextracted questions left anywhere in the uploaded file(s), return {"detectedTopic": "${args.topic}", "questions": [], "diagramSpecs": []}.`;
+  };
+
+  const resolveDetectedTopic = (
+    rawDetected?: unknown,
+    firstQTopic?: unknown
+  ): ApprovedTopic => {
+    // STRICT: When autoDetectTopic is false, NEVER fuzzy-match or alter the operator's exact chapter name!
     if (!args.autoDetectTopic) {
-      return (matchApprovedTopicFuzzy(args.topic) || "Kinematics");
+      return exactRequestedTopic.length >= 2 ? exactRequestedTopic : "Kinematics";
     }
     if (typeof rawDetected === "string") {
       const m = matchApprovedTopicFuzzy(rawDetected);
@@ -765,10 +1231,10 @@ Convert the uploaded Physics MCQ document(s) or text into verified rows strictly
       const m = matchApprovedTopicFuzzy(firstQTopic);
       if (m) return m;
     }
-    return matchApprovedTopicFuzzy(args.topic) || "Kinematics";
+    return exactRequestedTopic.length >= 2 ? exactRequestedTopic : "Kinematics";
   };
 
-  const runGemini = async () => {
+  const runPhase1Gemini = async (promptText: string) => {
     const ai = getAiClient();
     const parts: Array<
       | { text: string }
@@ -779,148 +1245,314 @@ Convert the uploaded Physics MCQ document(s) or text into verified rows strictly
         inlineData: { mimeType: f.mimeType, data: f.base64 },
       });
     }
-    parts.push({ text: userPrompt });
+    parts.push({ text: promptText });
 
-    const response = await generateContentWithRetry(ai, {
-      contents: { parts },
-      config: {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            detectedTopic: { type: Type.STRING },
-            questions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  Question_ID: { type: Type.STRING },
-                  Topic: { type: Type.STRING },
-                  Difficulty: { type: Type.STRING },
-                  Language: { type: Type.STRING },
-                  Question: { type: Type.STRING },
-                  Option_A: { type: Type.STRING },
-                  Option_B: { type: Type.STRING },
-                  Option_C: { type: Type.STRING },
-                  Option_D: { type: Type.STRING },
-                  Correct_Ans: { type: Type.STRING },
-                  Explanation: { type: Type.STRING },
-                  Image_File: { type: Type.STRING },
-                  OptA_Image_File: { type: Type.STRING },
-                  OptB_Image_File: { type: Type.STRING },
-                  OptC_Image_File: { type: Type.STRING },
-                  OptD_Image_File: { type: Type.STRING },
-                  Explanation_Image_File: { type: Type.STRING },
-                  sourceRef: { type: Type.STRING },
-                  formulaNote: { type: Type.STRING },
+    const response = await generateContentWithRetry(
+      ai,
+      {
+        contents: { parts },
+        config: {
+          systemInstruction: phase1SystemInstruction,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedTopic: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    Question_ID: { type: Type.STRING },
+                    Topic: { type: Type.STRING },
+                    Difficulty: { type: Type.STRING },
+                    Language: { type: Type.STRING },
+                    Question: { type: Type.STRING },
+                    Option_A: { type: Type.STRING },
+                    Option_B: { type: Type.STRING },
+                    Option_C: { type: Type.STRING },
+                    Option_D: { type: Type.STRING },
+                    Correct_Ans: { type: Type.STRING },
+                    Explanation: { type: Type.STRING },
+                    Image_File: { type: Type.STRING },
+                    OptA_Image_File: { type: Type.STRING },
+                    OptB_Image_File: { type: Type.STRING },
+                    OptC_Image_File: { type: Type.STRING },
+                    OptD_Image_File: { type: Type.STRING },
+                    Explanation_Image_File: { type: Type.STRING },
+                    sourceRef: { type: Type.STRING },
+                    formulaNote: { type: Type.STRING },
+                  },
+                  required: [
+                    "Question_ID",
+                    "Difficulty",
+                    "Language",
+                    "Question",
+                    "Option_A",
+                    "Option_B",
+                    "Option_C",
+                    "Option_D",
+                    "Correct_Ans",
+                    "Explanation",
+                  ],
                 },
-                required: [
-                  "Question_ID",
-                  "Difficulty",
-                  "Language",
-                  "Question",
-                  "Option_A",
-                  "Option_B",
-                  "Option_C",
-                  "Option_D",
-                  "Correct_Ans",
-                  "Explanation",
-                ],
+              },
+              diagramSpecs: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    filename: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                  },
+                  required: ["filename", "description"],
+                },
               },
             },
-            svgs: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  filename: { type: Type.STRING },
-                  svgXml: { type: Type.STRING },
-                },
-                required: ["filename", "svgXml"],
-              },
-            },
+            required: ["detectedTopic", "questions", "diagramSpecs"],
           },
-          required: ["detectedTopic", "questions", "svgs"],
         },
       },
-    });
-    return JSON.parse((response.text ?? "{}").trim());
+      { preferredThinking: ThinkingLevel.MEDIUM }
+    );
+    return safeParseJsonObject(response.text ?? "{}");
   };
 
-  if (args.provider === "openai") {
-    const parsed = await callOpenAiExtract({
-      systemInstruction,
-      userPrompt,
-      files: args.files,
-    });
-    const qs = (parsed.questions as Array<Partial<QuestionRow>>) || [];
-    return {
-      detectedTopic: resolveDetectedTopic(parsed.detectedTopic, qs[0]?.Topic),
-      questions: qs,
-      svgs: (parsed.svgs as Array<{ filename: string; svgXml: string }>) || [],
-      usedProvider: "openai",
-    };
-  }
-
-  if (args.provider === "gemini") {
-    const parsed = await runGemini();
-    const qs = (parsed.questions as Array<Partial<QuestionRow>>) || [];
-    return {
-      detectedTopic: resolveDetectedTopic(parsed.detectedTopic, qs[0]?.Topic),
-      questions: qs,
-      svgs: parsed.svgs || [],
-      usedProvider: "gemini",
-    };
-  }
-
-  // "auto": Try Gemini first (if configured), seamlessly fall back to OpenAI (if configured)
-  if (hasGeminiKey()) {
-    try {
-      const parsed = await runGemini();
-      const qs = (parsed.questions as Array<Partial<QuestionRow>>) || [];
-      return {
-        detectedTopic: resolveDetectedTopic(parsed.detectedTopic, qs[0]?.Topic),
-        questions: qs,
-        svgs: parsed.svgs || [],
-        usedProvider: "gemini",
-      };
-    } catch (geminiErr: unknown) {
-      if (hasOpenAiKey()) {
-        const parsed = await callOpenAiExtract({
-          systemInstruction,
-          userPrompt,
-          files: args.files,
-        });
-        const qs = (parsed.questions as Array<Partial<QuestionRow>>) || [];
-        return {
-          detectedTopic: resolveDetectedTopic(parsed.detectedTopic, qs[0]?.Topic),
-          questions: qs,
-          svgs:
-            (parsed.svgs as Array<{ filename: string; svgXml: string }>) || [],
-          usedProvider: "openai",
-        };
-      }
-      throw geminiErr;
+  const runPhase1SinglePass = async (
+    promptText: string,
+    forcedProvider?: "gemini" | "openai"
+  ): Promise<{
+    parsed: Record<string, unknown>;
+    usedProvider: "gemini" | "openai";
+  }> => {
+    const choice = forcedProvider || args.provider;
+    if (choice === "openai") {
+      const parsed = await callOpenAiExtract({
+        systemInstruction: phase1SystemInstruction,
+        userPrompt: promptText,
+        files: args.files,
+      });
+      return { parsed, usedProvider: "openai" };
     }
-  } else if (hasOpenAiKey()) {
-    const parsed = await callOpenAiExtract({
-      systemInstruction,
-      userPrompt,
-      files: args.files,
-    });
-    const qs = (parsed.questions as Array<Partial<QuestionRow>>) || [];
-    return {
-      detectedTopic: resolveDetectedTopic(parsed.detectedTopic, qs[0]?.Topic),
-      questions: qs,
-      svgs: (parsed.svgs as Array<{ filename: string; svgXml: string }>) || [],
-      usedProvider: "openai",
-    };
-  } else {
-    throw new Error(
-      "Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured in Settings > Secrets."
+    if (choice === "gemini") {
+      const parsed = await runPhase1Gemini(promptText);
+      return { parsed, usedProvider: "gemini" };
+    }
+    if (hasGeminiKey()) {
+      try {
+        const parsed = await runPhase1Gemini(promptText);
+        return { parsed, usedProvider: "gemini" };
+      } catch (geminiErr: unknown) {
+        if (hasOpenAiKey()) {
+          const parsed = await callOpenAiExtract({
+            systemInstruction: phase1SystemInstruction,
+            userPrompt: promptText,
+            files: args.files,
+          });
+          return { parsed, usedProvider: "openai" };
+        }
+        throw geminiErr;
+      }
+    } else if (hasOpenAiKey()) {
+      const parsed = await callOpenAiExtract({
+        systemInstruction: phase1SystemInstruction,
+        userPrompt: promptText,
+        files: args.files,
+      });
+      return { parsed, usedProvider: "openai" };
+    } else {
+      throw new Error(
+        "Neither GEMINI_API_KEY nor OPENAI_API_KEY is configured in Settings > Secrets."
+      );
+    }
+  };
+
+  // Run Pass 1
+  const pass1 = await runPhase1SinglePass(buildPhase1Prompt(firstId, []));
+  const usedProvider = pass1.usedProvider;
+  let detectedTopicRaw = pass1.parsed.detectedTopic;
+  let passesRun = 1;
+
+  const collectedQuestions: Array<Partial<QuestionRow>> = [];
+  const seenStemKeys = new Set<string>();
+  const collectedSpecsByFilename = new Map<string, DiagramSpecItem>();
+
+  const absorbPassResult = (parsed: Record<string, unknown>): number => {
+    const rawQs = Array.isArray(parsed.questions)
+      ? (parsed.questions as Array<Partial<QuestionRow>>)
+      : [];
+    const rawSpecs = Array.isArray(parsed.diagramSpecs)
+      ? (parsed.diagramSpecs as Array<{ filename?: string; description?: string }>)
+      : [];
+    // Also support legacy "svgs" if OpenAI returned inline svgs
+    const legacySvgs = Array.isArray(parsed.svgs)
+      ? (parsed.svgs as Array<{ filename?: string; svgXml?: string }>)
+      : [];
+
+    let addedUnique = 0;
+    const passSpecLookup = new Map<string, string>();
+    for (const sp of rawSpecs) {
+      if (sp?.filename && sp?.description) {
+        passSpecLookup.set(sp.filename.trim().toLowerCase(), sp.description.trim());
+      }
+    }
+    for (const lg of legacySvgs) {
+      if (lg?.filename && lg?.svgXml && !passSpecLookup.has(lg.filename.trim().toLowerCase())) {
+        passSpecLookup.set(
+          lg.filename.trim().toLowerCase(),
+          "Recreate the exact physics figure shown in the uploaded source document."
+        );
+      }
+    }
+
+    for (const q of rawQs) {
+      if (!q || !String(q.Question || "").trim()) continue;
+      const stemKey = normalizeQuestionStemKey(q);
+      if (seenStemKeys.has(stemKey)) continue;
+      seenStemKeys.add(stemKey);
+
+      // Assign guaranteed unique sequential Question_ID (only pairing consecutive en+hi rows)
+      const prevRow =
+        collectedQuestions.length > 0
+          ? collectedQuestions[collectedQuestions.length - 1]
+          : null;
+      const origId = String(q.Question_ID || "").trim();
+      const isBilingualPartner =
+        isBilingual &&
+        Boolean(prevRow) &&
+        prevRow!.Language === "en" &&
+        q.Language === "hi" &&
+        Boolean(origId) &&
+        origId === String(prevRow!.sourceRef || prevRow!.Question_ID || "").trim();
+
+      let assignedId: string;
+      if (isBilingualPartner && prevRow?.Question_ID) {
+        assignedId = prevRow.Question_ID;
+      } else {
+        const distinctCount = new Set(
+          collectedQuestions.map((x) => x.Question_ID).filter(Boolean)
+        ).size;
+        assignedId = formatSeqId(
+          parsedStart.prefix,
+          parsedStart.num + distinctCount,
+          parsedStart.pad
+        );
+        addedUnique++;
+      }
+
+      const remapImageRef = (rawRef?: string): string => {
+        if (!rawRef || !rawRef.trim()) return "";
+        const cleaned = rawRef.trim();
+        let remapped = cleaned;
+        if (origId && cleaned.toUpperCase().startsWith(origId.toUpperCase())) {
+          remapped = assignedId + cleaned.slice(origId.length);
+        } else if (/^[A-Za-z]\d+/.test(cleaned)) {
+          remapped = cleaned.replace(/^[A-Za-z]\d+/, assignedId);
+        } else {
+          remapped = `${assignedId}.svg`;
+        }
+        if (!/\.(svg|png)$/i.test(remapped)) {
+          remapped = `${remapped}.svg`;
+        }
+        const normalizedSvgName = remapped.replace(/\.png$/i, ".svg");
+        const desc =
+          passSpecLookup.get(cleaned.toLowerCase()) ||
+          passSpecLookup.get(normalizedSvgName.toLowerCase()) ||
+          `Technical JEE Main ${resolvedSubject} diagram for ${assignedId}: ${String(
+            q.Question || ""
+          ).slice(0, 180)}`;
+        if (!collectedSpecsByFilename.has(normalizedSvgName)) {
+          collectedSpecsByFilename.set(normalizedSvgName, {
+            filename: normalizedSvgName,
+            description: desc,
+            questionContext: String(q.Question || "").slice(0, 220),
+          });
+        }
+        return normalizedSvgName;
+      };
+
+      collectedQuestions.push({
+        ...q,
+        Course: resolvedCourse,
+        Subject: args.autoDetectTopic
+          ? getSubjectForTopic(String(q.Topic || exactRequestedTopic))
+          : resolvedSubject,
+        Topic: args.autoDetectTopic
+          ? String(q.Topic || exactRequestedTopic)
+          : exactRequestedTopic,
+        Difficulty: enforceStrictDifficulty(q.Difficulty),
+        Question_ID: assignedId,
+        Image_File: remapImageRef(q.Image_File),
+        OptA_Image_File: remapImageRef(q.OptA_Image_File),
+        OptB_Image_File: remapImageRef(q.OptB_Image_File),
+        OptC_Image_File: remapImageRef(q.OptC_Image_File),
+        OptD_Image_File: remapImageRef(q.OptD_Image_File),
+        Explanation_Image_File: remapImageRef(q.Explanation_Image_File),
+      });
+    }
+
+    return addedUnique;
+  };
+
+  absorbPassResult(pass1.parsed);
+
+  // AUTO-CONTINUATION: If a PDF or multiple files were uploaded and Pass 1 stopped early (e.g., 1 question out of 20),
+  // run up to 2 continuation passes to gather the remaining questions from the rest of the PDF!
+  const MAX_CONTINUATION_PASSES = 2;
+  for (let passIdx = 0; passIdx < MAX_CONTINUATION_PASSES; passIdx++) {
+    const distinctSoFar = new Set(
+      collectedQuestions.map((x) => x.Question_ID).filter(Boolean)
+    ).size;
+
+    if (
+      !hasMultiPageOrMultipleFiles ||
+      distinctSoFar === 0 ||
+      distinctSoFar >= targetExpected
+    ) {
+      break;
+    }
+
+    const nextPassStartId = formatSeqId(
+      parsedStart.prefix,
+      parsedStart.num + distinctSoFar,
+      parsedStart.pad
     );
+
+    try {
+      const nextPass = await runPhase1SinglePass(
+        buildPhase1Prompt(nextPassStartId, collectedQuestions),
+        usedProvider
+      );
+      passesRun++;
+      if (!detectedTopicRaw && nextPass.parsed.detectedTopic) {
+        detectedTopicRaw = nextPass.parsed.detectedTopic;
+      }
+      const added = absorbPassResult(nextPass.parsed);
+      if (added === 0) break;
+    } catch {
+      // Preserve everything already extracted on earlier passes
+      break;
+    }
   }
+
+  // PHASE 2: Generate crisp standalone SVGs in compact parallel batches for every diagram referenced
+  const diagramSpecs = Array.from(collectedSpecsByFilename.values());
+  const generatedSvgs = await generateSvgsInBatches({
+    specs: diagramSpecs,
+    files: args.files,
+    provider: usedProvider,
+  });
+
+  return {
+    detectedTopic: resolveDetectedTopic(
+      detectedTopicRaw,
+      collectedQuestions[0]?.Topic
+    ),
+    questions: collectedQuestions,
+    svgs: generatedSvgs,
+    usedProvider,
+    passesRun,
+  };
 }
 
 function getNextSequentialStartId(lastId: string): string {
@@ -985,16 +1617,28 @@ function normalizeAndSequenceExtracted(args: {
 
   for (let i = 0; i < args.rawQuestions.length; i++) {
     const item = args.rawQuestions[i];
+    const prevItem = i > 0 ? args.rawQuestions[i - 1] : null;
     const origId = (
       item.Question_ID || `Q${String(i + 1).padStart(3, "0")}`
     ).trim();
+    const prevOrigId = prevItem ? (prevItem.Question_ID || "").trim() : "";
+    const isBilingualPartner =
+      Boolean(prevItem) &&
+      origId === prevOrigId &&
+      prevItem!.Language !== item.Language &&
+      questions.length > 0;
 
-    if (!oldToNewId.has(origId)) {
+    let finalId: string;
+    if (isBilingualPartner) {
+      finalId = questions[questions.length - 1].Question_ID;
+    } else {
       if (oldToNewId.size >= maxCap) continue;
-      oldToNewId.set(origId, formatSeqId(prefix, nextNum, pad));
+      finalId = formatSeqId(prefix, nextNum, pad);
       nextNum++;
+      if (!oldToNewId.has(origId)) {
+        oldToNewId.set(origId, finalId);
+      }
     }
-    const finalId = oldToNewId.get(origId)!;
 
     const remapImg = (f?: string) => {
       if (!f || !f.trim()) return "";
@@ -1008,9 +1652,13 @@ function normalizeAndSequenceExtracted(args: {
     };
 
     const diff: DifficultyLevel =
-      item.Difficulty === "Easy" ||
-      item.Difficulty === "Medium" ||
-      item.Difficulty === "Hard"
+      args.difficultyMode === "Easy" ||
+      args.difficultyMode === "Medium" ||
+      args.difficultyMode === "Hard"
+        ? args.difficultyMode
+        : item.Difficulty === "Easy" ||
+          item.Difficulty === "Medium" ||
+          item.Difficulty === "Hard"
         ? item.Difficulty
         : defaultDiff;
 
@@ -1027,7 +1675,7 @@ function normalizeAndSequenceExtracted(args: {
     questions.push({
       Question_ID: finalId,
       Course: "JEE Main",
-      Subject: "Physics",
+      Subject: getSubjectForTopic(args.topic),
       Sub_Subject: "",
       Topic: args.topic,
       Difficulty: diff,
@@ -1097,8 +1745,8 @@ function buildExcelBufferFromQuestions(questions: QuestionRow[]): Buffer {
     Array.from(EXCEL_HEADERS),
     ...questions.map((q) => [
       q.Question_ID,
-      "JEE Main",
-      "Physics",
+      q.Course || "JEE Main",
+      q.Subject || getSubjectForTopic(q.Topic),
       "",
       q.Topic,
       q.Difficulty,
@@ -1320,6 +1968,11 @@ async function createAndStoreArchiveBundle(args: {
       baseName: archive.baseName,
       questionRange: `${startId}–${endId}`,
     });
+    clearWorkspaceDraftForUser(
+      args.createdByUserId,
+      args.assignmentId || completedAssignment?.id,
+      args.topic
+    );
   }
 
   return { archive, xlsxBuffer, zipBuffer, nextStartId, completedAssignment };
@@ -2585,7 +3238,105 @@ async function pollTelegramUpdatesOnce(): Promise<number> {
   }
 }
 
-type AuthedRequest = express.Request & { authUser?: SafePortalUser };
+type AuthedRequest = express.Request & {
+  authUser?: SafePortalUser;
+  authSource?: "firebase" | "legacy";
+};
+
+const BOOTSTRAPPED_ADMIN_EMAIL = "dr.fredibar@gmail.com";
+
+function loadFirebaseWebApiKey(): string {
+  try {
+    const cfgPath = path.join(__dirname, "firebase-applet-config.json");
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
+        apiKey?: string;
+      };
+      if (parsed?.apiKey && typeof parsed.apiKey === "string") {
+        return parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return "";
+}
+
+const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
+const firebaseTokenCache = new Map<
+  string,
+  { user: SafePortalUser; expiresAt: number }
+>();
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<SafePortalUser | null> {
+  if (!FIREBASE_WEB_API_KEY || !idToken || idToken.length < 40) return null;
+  const cacheKey = crypto.createHash("sha256").update(idToken).digest("hex");
+  const now = Date.now();
+  const cached = firebaseTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.user;
+  }
+
+  try {
+    const response = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+        FIREBASE_WEB_API_KEY
+      )}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        displayName?: string;
+        disabled?: boolean;
+      }>;
+    };
+    const fbUser = data.users?.[0];
+    if (!fbUser || !fbUser.localId || fbUser.disabled || !fbUser.emailVerified) {
+      return null;
+    }
+
+    const email = (fbUser.email || "").trim().toLowerCase();
+    const rawUsername = (email.split("@")[0] || fbUser.displayName || "member")
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]/g, "")
+      .slice(0, 44);
+    const username =
+      rawUsername.length >= 2
+        ? rawUsername
+        : `user_${fbUser.localId.slice(0, 8).toLowerCase()}`;
+
+    const safeUser: SafePortalUser = {
+      id: fbUser.localId,
+      username,
+      displayName: (fbUser.displayName || username).trim().slice(0, 80),
+      role: email === BOOTSTRAPPED_ADMIN_EMAIL ? "admin" : "contributor",
+      telegramLinkCode: "",
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (firebaseTokenCache.size > 200) {
+      firebaseTokenCache.clear();
+    }
+    firebaseTokenCache.set(cacheKey, {
+      user: safeUser,
+      expiresAt: now + 5 * 60 * 1000,
+    });
+    return safeUser;
+  } catch {
+    return null;
+  }
+}
 
 function extractBearerToken(req: express.Request): string | null {
   const header = req.header("authorization") || "";
@@ -2593,23 +3344,33 @@ function extractBearerToken(req: express.Request): string | null {
   return header.slice(7).trim() || null;
 }
 
-function requireAuth(
+async function requireAuth(
   req: AuthedRequest,
   res: express.Response,
   next: express.NextFunction
-): void {
+): Promise<void> {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({ error: "Sign in required." });
     return;
   }
-  const user = verifySessionToken(token);
-  if (!user) {
-    res.status(401).json({ error: "Session expired or invalid. Please sign in again." });
+  const legacyUser = verifySessionToken(token);
+  if (legacyUser) {
+    req.authUser = legacyUser;
+    req.authSource = "legacy";
+    next();
     return;
   }
-  req.authUser = user;
-  next();
+  const firebaseUser = await verifyFirebaseIdToken(token);
+  if (firebaseUser) {
+    req.authUser = firebaseUser;
+    req.authSource = "firebase";
+    next();
+    return;
+  }
+  res
+    .status(401)
+    .json({ error: "Session expired or invalid. Please sign in again." });
 }
 
 function requireAdmin(
@@ -2646,6 +3407,11 @@ async function detectTelegramBotUsername(): Promise<void> {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "50mb" }));
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    next();
+  });
 
   // Portal-only workflow (Gemini / OpenAI): Telegram auto-polling disabled.
 
@@ -2723,6 +3489,9 @@ async function startServer() {
   });
 
   app.get("/api/auth/me", requireAuth, (req: AuthedRequest, res) => {
+    syncStoreFromDiskIfChanged();
+    syncArchivesFromDiskIfChanged();
+    syncWorkspaceDraftsFromDiskIfChanged();
     const user = req.authUser!;
     const settings = getPortalSettings();
     const activeAssignments =
@@ -2737,12 +3506,16 @@ async function startServer() {
       user.role === "admin"
         ? listIssueRequests()
         : listIssueRequests({ userId: user.id });
+    const ownDrafts = workspaceDrafts
+      .filter((d) => user.role === "admin" || d.userId === user.id)
+      .map(({ questions: _q, svgs: _s, ...meta }) => meta);
 
     res.json({
       user,
       activeAssignments,
       completedAssignments,
       issueRequests,
+      workspaceDrafts: ownDrafts,
       portalSettings: {
         botUsername: settings.botUsername || detectedBotUsername || "",
         adminTelegramConfigured: Boolean(settings.adminTelegramChatId),
@@ -2762,12 +3535,22 @@ async function startServer() {
     requireAuth,
     requireAdmin,
     (_req: AuthedRequest, res) => {
+      syncStoreFromDiskIfChanged();
+      syncArchivesFromDiskIfChanged();
+      syncWorkspaceDraftsFromDiskIfChanged();
       const settings = getPortalSettings();
       res.json({
         users: listAllUsers(),
         assignments: listAssignments(),
         issueRequests: listIssueRequests(),
         activityLogs: listActivityLogs(300),
+        archives: generatedArchives.map(
+          ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
+            meta
+        ),
+        workspaceDrafts: workspaceDrafts.map(
+          ({ questions: _q, svgs: _s, ...meta }) => meta
+        ),
         portalSettings: {
           adminTelegramChatId: settings.adminTelegramChatId,
           botUsername: settings.botUsername || detectedBotUsername || "",
@@ -3317,6 +4100,64 @@ async function startServer() {
     });
   });
 
+  // GET /api/app-version — zero-cache build version stamp for automatic client refresh prompts
+  const serverStartedAt = new Date().toISOString();
+  app.get("/api/app-version", (_req, res) => {
+    res.setHeader(
+      "Cache-Control",
+      "no-store, no-cache, must-revalidate, proxy-revalidate"
+    );
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    const mode =
+      process.env.NODE_ENV === "production" ? "production" : "development";
+    if (mode !== "production") {
+      res.json({
+        buildId: "dev",
+        builtAt: serverStartedAt,
+        mode,
+      });
+      return;
+    }
+
+    const versionFile = path.resolve(__dirname, "dist", "version.json");
+    try {
+      if (fs.existsSync(versionFile)) {
+        const parsed = JSON.parse(fs.readFileSync(versionFile, "utf-8"));
+        if (parsed && typeof parsed.buildId === "string" && parsed.buildId) {
+          res.json({
+            buildId: parsed.buildId,
+            builtAt:
+              typeof parsed.builtAt === "string"
+                ? parsed.builtAt
+                : serverStartedAt,
+            mode,
+          });
+          return;
+        }
+      }
+    } catch {
+      // fall through to mtime fallback
+    }
+
+    const distIndex = path.resolve(__dirname, "dist", "index.html");
+    let fallbackId = `prod-${serverStartedAt}`;
+    try {
+      if (fs.existsSync(distIndex)) {
+        const stat = fs.statSync(distIndex);
+        fallbackId = `prod-${Math.floor(stat.mtimeMs)}`;
+      }
+    } catch {
+      // ignore
+    }
+    res.json({
+      buildId: fallbackId,
+      builtAt: serverStartedAt,
+      mode,
+    });
+  });
+
   // GET /api/providers — returns boolean readiness flags only (never exposes keys/tokens)
   app.get("/api/providers", requireAuth, (req: AuthedRequest, res) => {
     const appUrl = getConfiguredAppUrl();
@@ -3357,34 +4198,71 @@ async function startServer() {
           fileBase64,
           mimeType,
           rawText,
+          course,
+          subject,
           topic,
           autoDetectTopic = false,
           difficultyMode,
           languageMode = "en",
           startId = "Q001",
           provider = "auto",
+          expectedCount,
         } = req.body as {
           files?: Array<{ base64: string; mimeType: string; name?: string }>;
           fileBase64?: string;
           mimeType?: string;
           rawText?: string;
+          course?: string;
+          subject?: string;
           topic: string;
           autoDetectTopic?: boolean;
           difficultyMode: string;
           languageMode?: "en" | "en+hi";
           startId?: string;
           provider?: AiProviderChoice;
+          expectedCount?: number;
         };
 
-        // Strictly lock extraction to the exact chosen chapter (never auto-switch to another chapter)
-        const matchedApprovedTopic = matchApprovedTopicFuzzy(topic);
-        let enforcedTopic: ApprovedTopic = matchedApprovedTopic || "Kinematics";
-        let enforcedAutoDetect = false;
-        let enforcedDifficulty = difficultyMode;
+        // STRICT: Preserve the EXACT chapter/topic, course, subject, and difficulty selected by the operator.
+        // NEVER fuzzy-match or auto-detect a different chapter (e.g., never rewrite to "Sets, Relations and Functions").
+        const cleanRequestedTopic = String(topic || "").trim().slice(0, 120);
+        if (cleanRequestedTopic.length < 2) {
+          res.status(400).json({
+            error:
+              "Please select a chapter/topic before running question extraction.",
+          });
+          return;
+        }
+        let enforcedTopic: ApprovedTopic = cleanRequestedTopic;
+        const enforcedCourse =
+          typeof course === "string" && course.trim().length >= 2
+            ? course.trim().slice(0, 60)
+            : "JEE Main";
+        const enforcedSubject =
+          typeof subject === "string" && subject.trim().length >= 2
+            ? subject.trim().slice(0, 60)
+            : getSubjectForTopic(enforcedTopic);
+        const enforcedAutoDetect = false;
+        const validDiffModes = new Set<DifficultyMode>([
+          "Easy",
+          "Medium",
+          "Hard",
+          "Mixed 20/60/20",
+        ]);
+        let enforcedDifficulty: DifficultyMode = validDiffModes.has(
+          difficultyMode as DifficultyMode
+        )
+          ? (difficultyMode as DifficultyMode)
+          : "Easy";
         let enforcedLanguage = languageMode;
+        let enforcedExpectedCount =
+          typeof expectedCount === "number" && expectedCount > 0
+            ? Math.min(100, Math.round(expectedCount))
+            : adminSetRules.targetSetSize;
 
-        // Contributors may ONLY extract questions for chapters in their active assigned list
-        if (user.role === "contributor") {
+        // For legacy local-auth sessions, enforce local assignment lookup while honoring operator difficulty.
+        // For Firebase Auth sessions, Firestore rules & workspace state enforce chapter assignments.
+        if (user.role === "contributor" && req.authSource !== "firebase") {
           const activeList = getActiveAssignedTopicsForUser(user.id);
           const matchedAssignment = activeList.find(
             (a) => a.topic === enforcedTopic
@@ -3401,9 +4279,14 @@ async function startServer() {
             return;
           }
           enforcedTopic = matchedAssignment.topic;
-          enforcedAutoDetect = false;
-          enforcedDifficulty = matchedAssignment.difficultyMode;
+          if (!validDiffModes.has(difficultyMode as DifficultyMode)) {
+            enforcedDifficulty = matchedAssignment.difficultyMode;
+          }
           enforcedLanguage = matchedAssignment.languageMode;
+          enforcedExpectedCount =
+            typeof expectedCount === "number" && expectedCount > 0
+              ? Math.min(matchedAssignment.targetSetSize, Math.round(expectedCount))
+              : matchedAssignment.targetSetSize;
         }
 
         const normalizedFiles: Array<{
@@ -3428,24 +4311,41 @@ async function startServer() {
         const result = await runUniversalPhysicsExtraction({
           files: normalizedFiles,
           rawText,
+          course: enforcedCourse,
+          subject: enforcedSubject,
           topic: enforcedTopic,
           autoDetectTopic: enforcedAutoDetect,
           difficultyMode: enforcedDifficulty,
           languageMode: enforcedLanguage,
           startId,
           provider,
+          expectedCount: enforcedExpectedCount,
         });
 
-        // Strictly override every extracted row's Topic to the chosen chapter
+        // STRICT POST-LOCK: Stamp exact Course, Subject, Topic, and Difficulty on every extracted row.
+        // If operator selected Easy / Medium / Hard, NEVER allow mixed or AI-altered difficulties.
+        const isFixedDifficulty =
+          enforcedDifficulty === "Easy" ||
+          enforcedDifficulty === "Medium" ||
+          enforcedDifficulty === "Hard";
         const strictlyTaggedQuestions = (result.questions || []).map((q) => ({
           ...q,
+          Course: enforcedCourse,
+          Subject: enforcedSubject,
           Topic: enforcedTopic,
+          Difficulty: isFixedDifficulty
+            ? enforcedDifficulty
+            : q.Difficulty === "Easy" ||
+              q.Difficulty === "Medium" ||
+              q.Difficulty === "Hard"
+            ? q.Difficulty
+            : "Medium",
         }));
 
         const uniqueExtractedCount = new Set(
           strictlyTaggedQuestions.map((q) => q.Question_ID)
         ).size;
-        const svgCount = Object.keys(result.svgs || {}).length;
+        const svgCount = Array.isArray(result.svgs) ? result.svgs.length : 0;
         const sourceDesc =
           normalizedFiles.length > 0
             ? `${normalizedFiles.length} file(s): ${normalizedFiles
@@ -3458,7 +4358,11 @@ async function startServer() {
           action: "questions_extracted",
           chapter: enforcedTopic,
           summary: `Extracted ${uniqueExtractedCount} question(s) & ${svgCount} SVG(s) via ${(result.usedProvider || provider).toUpperCase()}`,
-          details: `Source: ${sourceDesc} · ${enforcedDifficulty} · ${enforcedLanguage}`,
+          details: `Source: ${sourceDesc} · ${enforcedDifficulty} · ${enforcedLanguage}${
+            result.passesRun && result.passesRun > 1
+              ? ` · ${result.passesRun} scan passes`
+              : ""
+          }`,
         });
 
         res.json({
@@ -3492,13 +4396,13 @@ async function startServer() {
         const ai = getAiClient();
         const response = await generateContentWithRetry(ai, {
           contents: `Generate a publication-grade, technically accurate standalone SVG diagram for filename "${filename}".
-Physics Context: ${questionContext || "JEE Main Physics"}
+Context: ${questionContext || "JEE Main Physics / Mathematics"}
 Diagram Instructions: ${prompt}
 Requirements:
 - Valid standalone SVG (<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 380 220' width='380' height='220'>...</svg>)
 - Soft shaded card backdrop (#ffffff to #f8fafc linearGradient, rounded rect rx='10', stroke='#cbd5e1')
-- Accurate physics symbols (resistors, inductors, capacitors, AC sources, batteries with long + / short thick - plates, diodes, axes with arrowheads, crisp labels in Segoe UI/Georgia)
-- Zero overlapping text, zero disconnected wires.`,
+- Accurate technical/mathematical symbols (coordinate axes with arrowheads, function graphs, conics, shaded regions, geometric shapes, 3D vectors, Venn diagrams, resistors, inductors, capacitors, batteries, diodes, crisp labels in Segoe UI/Georgia)
+- Zero overlapping text, zero disconnected lines/wires.`,
           config: {
             responseMimeType: "application/json",
             responseSchema: {
@@ -3788,6 +4692,7 @@ Requirements:
 
   // GET /api/admin-rules — returns rules, permitted accumulators, and permitted archives
   app.get("/api/admin-rules", requireAuth, (req: AuthedRequest, res) => {
+    syncArchivesFromDiskIfChanged();
     const user = req.authUser!;
     const visibleAccumulators = Array.from(chatAccumulators.values())
       .filter((acc) => user.role === "admin" || acc.chatId === user.telegramChatId)
@@ -3808,17 +4713,10 @@ Requirements:
         };
       });
 
-    const visibleArchives = generatedArchives
-      .filter(
-        (a) =>
-          user.role === "admin" ||
-          a.createdByUserId === user.id ||
-          (user.telegramChatId && a.chatId === user.telegramChatId)
-      )
-      .map(
-        ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
-          meta
-      );
+    const visibleArchives = generatedArchives.map(
+      ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
+        meta
+    );
 
     res.json({
       adminSetRules,
@@ -3961,22 +4859,40 @@ Requirements:
     }
   );
 
-  // GET /api/archives — All authenticated team members (Contributors & Admin) can view & download every generated file (Delete remains Admin-only)
-  app.get("/api/archives", requireAuth, (_req: AuthedRequest, res) => {
+  // GET /api/archives — Scoped to Admin, creator, or archives explicitly shared with Admin
+  app.get("/api/archives", requireAuth, (req: AuthedRequest, res) => {
+    syncArchivesFromDiskIfChanged();
+    const user = req.authUser!;
+    const visible = generatedArchives.filter(
+      (a) =>
+        user.role === "admin" ||
+        a.createdByUserId === user.id ||
+        Boolean(a.sharedWithAdmin)
+    );
     res.json({
       adminSetRules,
-      archives: generatedArchives.map(
+      archives: visible.map(
         ({ xlsxBase64: _x, zipBase64: _z, questions: _q, svgs: _s, ...meta }) =>
           meta
       ),
     });
   });
 
-  // GET /api/archives/:id — All authenticated team members can download any generated archive file (.xlsx / .zip)
+  // GET /api/archives/:id — Scoped to Admin, creator, or archives explicitly shared with Admin
   app.get("/api/archives/:id", requireAuth, (req: AuthedRequest, res) => {
+    syncArchivesFromDiskIfChanged();
+    const user = req.authUser!;
     const archive = generatedArchives.find((a) => a.id === req.params.id);
     if (!archive) {
       res.status(404).json({ error: "Generated archive bundle not found." });
+      return;
+    }
+    if (
+      user.role !== "admin" &&
+      archive.createdByUserId !== user.id &&
+      !archive.sharedWithAdmin
+    ) {
+      res.status(403).json({ error: "You do not have access to this archive." });
       return;
     }
     const mode = String(req.query.mode || "").trim().toLowerCase();
@@ -4002,6 +4918,148 @@ Requirements:
     }
     res.json({ archive });
   });
+
+  // =========================================================================
+  // LIVE CONTRIBUTOR WORKSPACE DRAFTS (IN-PROGRESS WORK SYNCED TO ADMIN PANEL)
+  // =========================================================================
+
+  app.get("/api/workspace-drafts", requireAuth, (req: AuthedRequest, res) => {
+    syncWorkspaceDraftsFromDiskIfChanged();
+    const user = req.authUser!;
+    const visible = workspaceDrafts
+      .filter((d) => user.role === "admin" || d.userId === user.id)
+      .map(({ questions: _q, svgs: _s, ...meta }) => meta);
+    res.json({ workspaceDrafts: visible });
+  });
+
+  app.get("/api/workspace-drafts/:id", requireAuth, (req: AuthedRequest, res) => {
+    syncWorkspaceDraftsFromDiskIfChanged();
+    const user = req.authUser!;
+    const draft = workspaceDrafts.find((d) => d.id === req.params.id);
+    if (!draft) {
+      res.status(404).json({ error: "Workspace draft not found." });
+      return;
+    }
+    if (user.role !== "admin" && draft.userId !== user.id) {
+      res.status(403).json({ error: "You do not have access to this draft." });
+      return;
+    }
+    res.json({ draft });
+  });
+
+  app.post("/api/workspace-drafts", requireAuth, (req: AuthedRequest, res) => {
+    try {
+      syncWorkspaceDraftsFromDiskIfChanged();
+      const user = req.authUser!;
+      const {
+        assignmentId,
+        topic,
+        difficultyMode,
+        targetSetSize,
+        questions,
+        svgs,
+      } = req.body as {
+        assignmentId?: string;
+        topic?: ApprovedTopic;
+        difficultyMode?: DifficultyMode;
+        targetSetSize?: number;
+        questions?: QuestionRow[];
+        svgs?: Record<string, string>;
+      };
+
+      const resolvedTopic = matchApprovedTopicFuzzy(topic || "") || "Kinematics";
+      const cleanAssignmentId =
+        typeof assignmentId === "string" && assignmentId.trim()
+          ? assignmentId.trim().slice(0, 80)
+          : undefined;
+
+      if (!Array.isArray(questions) || questions.length === 0) {
+        clearWorkspaceDraftForUser(user.id, cleanAssignmentId, resolvedTopic);
+        res.json({ ok: true, cleared: true });
+        return;
+      }
+
+      const trimmedQuestions = questions.slice(0, 400);
+      const uniqueIds = getUniqueQuestionIds(trimmedQuestions);
+      const startId = uniqueIds[0] || "Q001";
+      const endId = uniqueIds[uniqueIds.length - 1] || startId;
+      const safeSvgs: Record<string, string> = {};
+      if (svgs && typeof svgs === "object") {
+        for (const [k, v] of Object.entries(svgs).slice(0, 400)) {
+          if (typeof k === "string" && typeof v === "string") {
+            safeSvgs[k] = v;
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingIdx = workspaceDrafts.findIndex(
+        (d) =>
+          d.userId === user.id &&
+          ((cleanAssignmentId && d.assignmentId === cleanAssignmentId) ||
+            d.topic === resolvedTopic)
+      );
+
+      const entry: WorkspaceDraftEntry = {
+        id:
+          existingIdx >= 0
+            ? workspaceDrafts[existingIdx].id
+            : `draft_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        assignmentId: cleanAssignmentId,
+        topic: resolvedTopic,
+        difficultyMode: difficultyMode || "Easy",
+        startId,
+        endId,
+        uniqueQuestionCount: uniqueIds.length,
+        targetSetSize: Math.max(
+          1,
+          Math.min(200, Math.round(Number(targetSetSize) || adminSetRules.targetSetSize))
+        ),
+        svgCount: Object.keys(safeSvgs).length,
+        questions: trimmedQuestions,
+        svgs: safeSvgs,
+        updatedAt: nowIso,
+      };
+
+      if (existingIdx >= 0) {
+        workspaceDrafts.splice(existingIdx, 1);
+      }
+      workspaceDrafts.unshift(entry);
+      if (workspaceDrafts.length > MAX_WORKSPACE_DRAFTS) {
+        workspaceDrafts.length = MAX_WORKSPACE_DRAFTS;
+      }
+      saveWorkspaceDraftsToDisk();
+
+      const { questions: _q, svgs: _s, ...meta } = entry;
+      res.json({ ok: true, draft: meta });
+    } catch (error: unknown) {
+      res.status(500).json({ error: formatCleanApiError(error) });
+    }
+  });
+
+  app.delete(
+    "/api/workspace-drafts/:id",
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      syncWorkspaceDraftsFromDiskIfChanged();
+      const user = req.authUser!;
+      const idx = workspaceDrafts.findIndex((d) => d.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: "Workspace draft not found." });
+        return;
+      }
+      if (user.role !== "admin" && workspaceDrafts[idx].userId !== user.id) {
+        res.status(403).json({ error: "You can only remove your own workspace draft." });
+        return;
+      }
+      workspaceDrafts.splice(idx, 1);
+      saveWorkspaceDraftsToDisk();
+      res.json({ ok: true });
+    }
+  );
 
   // POST /api/archives/save — STRICT fixed assigned question count + STRICT chosen chapter + unique Question_IDs + auto-remove completed chapter
   app.post("/api/archives/save", requireAuth, async (req: AuthedRequest, res) => {
@@ -4030,7 +5088,7 @@ Requirements:
         return;
       }
 
-      let resolvedTopic = matchApprovedTopicFuzzy(topic) || "Kinematics";
+      let resolvedTopic = String(topic || "").trim().slice(0, 120) || "Kinematics";
       let matchedAssignmentId = assignmentId;
       let requiredTargetCount = adminSetRules.lockSetSize
         ? adminSetRules.targetSetSize
@@ -4087,10 +5145,15 @@ Requirements:
         finalSvgs = trimmedSvgs;
       }
 
-      // Strictly lock every question row's Topic to the chosen chapter
+      // Strictly lock every question row's Topic (and fixed Difficulty if Easy/Medium/Hard)
+      const isFixedDiff =
+        difficultyMode === "Easy" ||
+        difficultyMode === "Medium" ||
+        difficultyMode === "Hard";
       finalQuestions = finalQuestions.map((q) => ({
         ...q,
         Topic: resolvedTopic,
+        Difficulty: isFixedDiff ? difficultyMode : q.Difficulty,
       }));
 
       const { archive, nextStartId, completedAssignment } =
@@ -4335,13 +5398,46 @@ Requirements:
     if (!fs.existsSync(distIndexPath)) {
       return false;
     }
+    const setNoCacheHeaders = (res: express.Response) => {
+      res.setHeader(
+        "Cache-Control",
+        "no-store, no-cache, must-revalidate, proxy-revalidate"
+      );
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+    };
+
+    // Content-hashed Vite JS/CSS bundles can be cached long-term safely
+    const distAssetsPath = path.join(distPath, "assets");
+    if (fs.existsSync(distAssetsPath)) {
+      app.use(
+        "/assets",
+        express.static(distAssetsPath, {
+          maxAge: isProd ? "365d" : 0,
+          immutable: isProd,
+        })
+      );
+    }
+
+    // Serve other static files from dist/, never caching HTML or version.json
     app.use(
       express.static(distPath, {
-        index: "index.html",
-        maxAge: isProd ? "1h" : 0,
+        index: false,
+        maxAge: isProd ? "10m" : 0,
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith(".html") ||
+            filePath.endsWith("version.json")
+          ) {
+            setNoCacheHeaders(res);
+          }
+        },
       })
     );
+
+    // SPA shell always served with no-store so Republished Shared App updates take effect immediately
     app.get("*", (_req, res) => {
+      setNoCacheHeaders(res);
       res.sendFile(distIndexPath);
     });
     return true;

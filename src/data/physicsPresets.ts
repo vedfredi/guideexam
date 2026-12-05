@@ -1,4 +1,18 @@
-export const APPROVED_TOPICS = [
+export type ApprovedSubject = string;
+
+export const DEFAULT_COURSES = [
+  "JEE Main",
+  "JEE Advanced",
+  "NEET",
+] as const;
+
+export const DEFAULT_SUBJECTS = [
+  "Physics",
+  "Mathematics",
+  "Chemistry",
+] as const;
+
+export const PHYSICS_TOPICS = [
   "Physics and Measurement",
   "Kinematics",
   "Laws of Motion",
@@ -21,11 +35,313 @@ export const APPROVED_TOPICS = [
   "Experimental Skills",
 ] as const;
 
-export type ApprovedTopic = (typeof APPROVED_TOPICS)[number];
+export const MATHEMATICS_TOPICS = [
+  "Sets, Relations and Functions",
+  "Complex Numbers and Quadratic Equations",
+  "Matrices and Determinants",
+  "Permutations and Combinations",
+  "Binomial Theorem and its Simple Applications",
+  "Sequence and Series",
+  "Limit, Continuity and Differentiability",
+  "Integral Calculus",
+  "Differential Equations",
+  "Coordinate Geometry",
+  "Three Dimensional Geometry",
+  "Vector Algebra",
+  "Statistics and Probability",
+  "Trigonometry",
+] as const;
+
+export const APPROVED_TOPICS = [
+  ...PHYSICS_TOPICS,
+  ...MATHEMATICS_TOPICS,
+] as const;
+
+export type PhysicsTopic = (typeof PHYSICS_TOPICS)[number];
+export type MathematicsTopic = (typeof MATHEMATICS_TOPICS)[number];
+export type ApprovedTopic = string;
 export type DifficultyLevel = "Easy" | "Medium" | "Hard";
 export type DifficultyMode = "Easy" | "Medium" | "Hard" | "Mixed 20/60/20";
 export type DiagramFormat = "svg" | "png";
 export type LanguageMode = "en" | "en+hi";
+
+export interface CatalogChapterItem {
+  id: string;
+  course: string;
+  subject: string;
+  chapter: string;
+  code?: string;
+  defaultHardSetSize?: number;
+  builtIn?: boolean;
+  createdBy?: string;
+  createdAt?: string;
+}
+
+export const MATHEMATICS_TOPIC_CODES: Record<MathematicsTopic, string> = {
+  "Sets, Relations and Functions": "MA-MCQ-01",
+  "Complex Numbers and Quadratic Equations": "MA-MCQ-02",
+  "Matrices and Determinants": "MA-MCQ-03",
+  "Permutations and Combinations": "MA-MCQ-04",
+  "Binomial Theorem and its Simple Applications": "MA-MCQ-05",
+  "Sequence and Series": "MA-MCQ-06",
+  "Limit, Continuity and Differentiability": "MA-MCQ-07",
+  "Integral Calculus": "MA-MCQ-08",
+  "Differential Equations": "MA-MCQ-09",
+  "Coordinate Geometry": "MA-MCQ-10",
+  "Three Dimensional Geometry": "MA-MCQ-11",
+  "Vector Algebra": "MA-MCQ-12",
+  "Statistics and Probability": "MA-MCQ-13",
+  Trigonometry: "MA-MCQ-14",
+};
+
+export const BUILT_IN_CATALOG_CHAPTERS: CatalogChapterItem[] = [
+  ...PHYSICS_TOPICS.map((chapter, idx) => ({
+    id: `builtin_jee_main_physics_${idx + 1}`,
+    course: "JEE Main",
+    subject: "Physics",
+    chapter,
+    builtIn: true,
+  })),
+  ...MATHEMATICS_TOPICS.map((chapter, idx) => ({
+    id: `builtin_jee_main_math_${idx + 1}`,
+    course: "JEE Main",
+    subject: "Mathematics",
+    chapter,
+    code: MATHEMATICS_TOPIC_CODES[chapter],
+    defaultHardSetSize: 10,
+    builtIn: true,
+  })),
+];
+
+let dynamicCatalogCache: CatalogChapterItem[] = [];
+
+export function setDynamicCatalogChapters(
+  chapters: CatalogChapterItem[]
+): void {
+  dynamicCatalogCache = chapters;
+}
+
+export function getMergedCatalogChapters(
+  customChapters?: CatalogChapterItem[]
+): CatalogChapterItem[] {
+  const extras = customChapters ?? dynamicCatalogCache;
+  const seen = new Set<string>();
+  const out: CatalogChapterItem[] = [];
+  for (const item of [...BUILT_IN_CATALOG_CHAPTERS, ...extras]) {
+    const key = `${item.course.trim().toLowerCase()}::${item.subject
+      .trim()
+      .toLowerCase()}::${item.chapter.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+export function getCatalogCourses(
+  customChapters?: CatalogChapterItem[]
+): string[] {
+  const merged = getMergedCatalogChapters(customChapters);
+  const courses: string[] = [];
+  for (const item of merged) {
+    if (!courses.includes(item.course)) {
+      courses.push(item.course);
+    }
+  }
+  return courses;
+}
+
+export function getCatalogSubjectsForCourse(
+  course: string,
+  customChapters?: CatalogChapterItem[]
+): string[] {
+  const merged = getMergedCatalogChapters(customChapters);
+  const subjects: string[] = [];
+  for (const item of merged) {
+    if (
+      item.course.toLowerCase() === course.toLowerCase() &&
+      !subjects.includes(item.subject)
+    ) {
+      subjects.push(item.subject);
+    }
+  }
+  return subjects;
+}
+
+export function getCatalogChaptersFor(
+  course: string,
+  subject: string,
+  customChapters?: CatalogChapterItem[]
+): CatalogChapterItem[] {
+  const merged = getMergedCatalogChapters(customChapters);
+  return merged.filter(
+    (item) =>
+      item.course.toLowerCase() === course.toLowerCase() &&
+      item.subject.toLowerCase() === subject.toLowerCase()
+  );
+}
+
+export function findCatalogEntryByTopic(
+  topic: string,
+  customChapters?: CatalogChapterItem[],
+  preferredCourse?: string,
+  preferredSubject?: string
+): CatalogChapterItem | undefined {
+  const merged = getMergedCatalogChapters(customChapters);
+  const lower = topic.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (preferredCourse && preferredSubject) {
+    const exactScoped = merged.find(
+      (item) =>
+        item.course.toLowerCase() === preferredCourse.toLowerCase() &&
+        item.subject.toLowerCase() === preferredSubject.toLowerCase() &&
+        item.chapter.toLowerCase() === lower
+    );
+    if (exactScoped) return exactScoped;
+  }
+  return merged.find((item) => item.chapter.toLowerCase() === lower);
+}
+
+export function getCourseForTopic(
+  topic: string,
+  customChapters?: CatalogChapterItem[]
+): string {
+  const entry = findCatalogEntryByTopic(topic, customChapters);
+  return entry?.course || "JEE Main";
+}
+
+export function getSubjectForTopic(
+  topic: string,
+  customChapters?: CatalogChapterItem[]
+): ApprovedSubject {
+  const entry = findCatalogEntryByTopic(topic, customChapters);
+  if (entry) return entry.subject;
+  return (MATHEMATICS_TOPICS as readonly string[]).includes(topic)
+    ? "Mathematics"
+    : "Physics";
+}
+
+export function getTopicsForSubject(
+  subject: ApprovedSubject,
+  course = "JEE Main",
+  customChapters?: CatalogChapterItem[]
+): string[] {
+  const items = getCatalogChaptersFor(course, subject, customChapters);
+  if (items.length > 0) {
+    return items.map((i) => i.chapter);
+  }
+  return subject === "Mathematics"
+    ? [...MATHEMATICS_TOPICS]
+    : [...PHYSICS_TOPICS];
+}
+
+export function isKnownCatalogTopic(
+  topic: string,
+  customChapters?: CatalogChapterItem[]
+): boolean {
+  return Boolean(findCatalogEntryByTopic(topic, customChapters));
+}
+
+export function getMathWorkOrderCode(
+  topic: string,
+  difficultyMode?: DifficultyMode,
+  customChapters?: CatalogChapterItem[]
+): string | null {
+  const entry = findCatalogEntryByTopic(topic, customChapters);
+  const base =
+    entry?.code?.trim() ||
+    (MATHEMATICS_TOPIC_CODES as Record<string, string>)[topic];
+  if (!base) return null;
+  if (!difficultyMode) return base;
+  const suffix =
+    difficultyMode === "Easy"
+      ? "E"
+      : difficultyMode === "Medium"
+      ? "M"
+      : difficultyMode === "Hard"
+      ? "H"
+      : "X";
+  return `${base}${suffix}`;
+}
+
+export function getRecommendedSetSize(
+  subject: ApprovedSubject,
+  difficultyMode: DifficultyMode,
+  fallback = 20,
+  chapterEntry?: Pick<CatalogChapterItem, "defaultHardSetSize">
+): number {
+  if (difficultyMode === "Hard") {
+    if (chapterEntry?.defaultHardSetSize) {
+      return chapterEntry.defaultHardSetSize;
+    }
+    if (subject.toLowerCase() === "mathematics") {
+      return 10;
+    }
+  }
+  return fallback || 20;
+}
+
+export interface ParsedBulkChapter {
+  chapter: string;
+  code?: string;
+}
+
+export function parseBulkChapterLines(
+  rawText: string,
+  autoCodePrefix = "",
+  existingCount = 0
+): ParsedBulkChapter[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+  const rawLines = trimmed.includes("\n")
+    ? trimmed.split(/\r?\n/)
+    : trimmed.split(/[,;]/);
+
+  const prefixClean = autoCodePrefix.trim();
+  const seen = new Set<string>();
+  const results: ParsedBulkChapter[] = [];
+
+  for (const rawLine of rawLines) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    // Strip leading bullets or numbering like "1. ", "01) ", "- ", "• "
+    line = line.replace(/^(?:[-•*]+|\d{1,3}\s*[.):-])\s*/, "").trim();
+    if (!line) continue;
+
+    let code: string | undefined;
+    // Match "[CH-MCQ-01] Atomic Structure" or "CH-MCQ-01: Atomic Structure" or "CH-MCQ-01 - Atomic Structure"
+    const bracketMatch = line.match(/^\[([A-Za-z0-9_-]{2,24})\]\s*(.+)$/);
+    const colonMatch = line.match(
+      /^([A-Za-z]{1,6}-[A-Za-z0-9-]{2,20})\s*[:\-–—|]\s*(.+)$/
+    );
+    if (bracketMatch) {
+      code = bracketMatch[1].trim().slice(0, 24);
+      line = bracketMatch[2].trim();
+    } else if (colonMatch) {
+      code = colonMatch[1].trim().slice(0, 24);
+      line = colonMatch[2].trim();
+    }
+
+    const chapter = line.replace(/\s+/g, " ").trim().slice(0, 100);
+    if (chapter.length < 2) continue;
+    const key = chapter.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    if (!code && prefixClean) {
+      const seqNum = existingCount + results.length + 1;
+      const needsDash = !/[-_]$/.test(prefixClean);
+      code = `${prefixClean}${needsDash ? "-" : ""}${String(seqNum).padStart(
+        2,
+        "0"
+      )}`.slice(0, 24);
+    }
+
+    results.push({ chapter, code });
+  }
+
+  return results;
+}
 
 export const EXCEL_HEADERS = [
   "Question_ID",
@@ -1535,18 +1851,22 @@ export function buildMasterPrompt(config: {
   diagramFormat: DiagramFormat;
   targetSetSize?: number;
 }): string {
+  const subject = getSubjectForTopic(config.topic);
+  const subjectTopics = getTopicsForSubject(subject);
+  const mathCode = getMathWorkOrderCode(config.topic, config.difficultyMode);
   const langLabel =
     config.languageMode === "en+hi" ? "Bilingual en + hi" : "en ONLY";
   const ext = `.${config.diagramFormat}`;
-  const setSize = config.targetSetSize || 20;
+  const setSize = config.targetSetSize || getRecommendedSetSize(subject, config.difficultyMode, 20);
 
-  return `You are an expert JEE Main Physics content engineer, technical SVG illustrator, and Python automation developer.
+  return `You are an expert JEE Main ${subject} content engineer, technical SVG illustrator, and Python automation developer.
 
-I am uploading a PDF/image containing Physics MCQ questions. Convert them into a 100% upload-ready Excel workbook (\`<Topic>_<Difficulty>_<StartID>-<EndID>.xlsx\`) and matching diagram bundle (\`<Topic>_<Difficulty>_<StartID>-<EndID>.zip\`) with identical base filenames using ONE ready-to-run Google Colab Python script.
+I am uploading a PDF/image containing ${subject} MCQ questions. Convert them into a 100% upload-ready Excel workbook (\`<Topic>_<Difficulty>_<StartID>-<EndID>.xlsx\`) and matching diagram bundle (\`<Topic>_<Difficulty>_<StartID>-<EndID>.zip\`) with identical base filenames using ONE ready-to-run Google Colab Python script.
 
 ---
 ### 1. TARGET SET CONFIGURATION (FILL BEFORE RUNNING)
-- Target Topic: ${config.topic}
+- Target Subject: ${subject}
+- Target Topic: ${config.topic}${mathCode ? ` [${mathCode}]` : ""}
 - Target Difficulty Mode: ${config.difficultyMode}
 - Language(s): ${langLabel}
 - Start Question_ID From: ${config.startId}
@@ -1557,15 +1877,15 @@ I am uploading a PDF/image containing Physics MCQ questions. Convert them into a
 ### 2. STRICT COURSE, SUBJECT & TOPIC TAXONOMY
 Use these EXACT strings (case-sensitive, zero typos, zero trailing spaces):
 - Course: \`JEE Main\`
-- Subject: \`Physics\`
+- Subject: \`${subject}\`
 - Sub_Subject: \`\` (MUST be blank / empty string — NEVER write "None")
-- Approved Topic Names (ONLY use one of these 20 exact strings):
-${APPROVED_TOPICS.map((t, i) => `  ${i + 1}. \`${t}\``).join("\n")}
+- Approved ${subject} Topic Names (ONLY use one of these ${subjectTopics.length} exact strings):
+${subjectTopics.map((t, i) => `  ${i + 1}. \`${t}\``).join("\n")}
 
 ---
 ### 3. STRICT QUESTION CAP, ID SEQUENCING & DIFFICULTY RULES
 - **Dynamic Question_ID Sequencing (Never Repeat):** Start numbering strictly from \`Start Question_ID From\` specified in Section 1 (\`${config.startId}\`) and increment sequentially by +1 while preserving prefix and zero-padding (e.g., Set 1: \`Q001\`–\`Q020\`, Set 2: \`Q021\`–\`Q040\`, Set 3: \`Q041\`–\`Q060\`).
-- Target **${setSize} unique Question_IDs per \`.xlsx\` file** (configurable by Admin, e.g. 20 or 30).
+- Target **${setSize} unique Question_IDs per \`.xlsx\` file** (configurable by Admin, e.g. 20 or 10 for Hard sets).
 - Both generated files MUST have the exact same base filename: \`<Topic>_<Difficulty>_<StartID>-<EndID>.xlsx\` and \`<Topic>_<Difficulty>_<StartID>-<EndID>.zip\`.
 - If Bilingual (\`en\` + \`hi\`) is requested, each question gets TWO consecutive rows sharing the EXACT same \`Question_ID\` (first row \`Language = en\`, second row \`Language = hi\`) and identical image filenames in columns \`O\`–\`T\`.
 - Difficulty column values MUST be strictly one of: \`Easy\`, \`Medium\`, \`Hard\`.
@@ -1602,26 +1922,34 @@ The generated \`.xlsx\` file MUST have:
 ---
 ### 5. CRITICAL DATABASE & FORMATTING CONSTRAINTS (ZERO UPLOAD ERRORS)
 - **NEVER put raw \`<svg>\` or HTML markup inside \`Question\`, \`Option_A\`–\`Option_D\`, or \`Explanation\`!** The backend MySQL database uses short \`VARCHAR\` columns (\`opt_a\`, \`opt_b\`, etc.) and will throw \`Data truncation: Data too long\` if long markup is placed there.
-- Keep \`Option_A\`–\`Option_D\` concise (well under 200 characters). If options themselves are diagrams, set option text to short labels like \`Circuit (A)\`, \`Circuit (B)\`, \`Circuit (C)\`, \`Circuit (D)\` (or \`Graph (A)\`–\`Graph (D)\`) and place exact filenames matching that row's \`Question_ID\` in \`OptA_Image_File\`–\`OptD_Image_File\` (e.g., \`<Question_ID>_A${ext}\`, \`<Question_ID>_B${ext}\`, \`<Question_ID>_C${ext}\`, \`<Question_ID>_D${ext}\`).
+- Keep \`Option_A\`–\`Option_D\` concise (well under 200 characters). If options themselves are diagrams/graphs, set option text to short labels like \`Graph (A)\`, \`Graph (B)\`, \`Graph (C)\`, \`Graph (D)\` and place exact filenames matching that row's \`Question_ID\` in \`OptA_Image_File\`–\`OptD_Image_File\` (e.g., \`<Question_ID>_A${ext}\`, \`<Question_ID>_B${ext}\`, \`<Question_ID>_C${ext}\`, \`<Question_ID>_D${ext}\`).
 - Place question diagram filenames in \`Image_File\` (e.g., \`<Question_ID>${ext}\`) and explanation diagram filenames in \`Explanation_Image_File\` (e.g., \`<Question_ID>_exp${ext}\`).
-- Use clean Unicode math notation (\`Ω\`, \`μ\`, \`π\`, \`Δ\`, \`±\`, \`×\`, \`−\`, \`°\`, \`√\`, superscripts \`⁻⁶\`, \`²\`, \`⁻¹\`, subscripts \`₁\`, \`₂\`) — no raw broken LaTeX unless explicitly requested.
+- Use clean Unicode math notation (\`∫\`, \`∑\`, \`∞\`, \`∈\`, \`∪\`, \`∩\`, \`≤\`, \`≥\`, \`≠\`, \`π\`, \`Δ\`, \`θ\`, \`±\`, \`×\`, \`−\`, \`°\`, \`√\`, superscripts \`²\`, \`³\`, \`⁻¹\`, subscripts \`₁\`, \`₂\`) — no raw broken LaTeX unless explicitly requested.
 - Every single filename referenced in columns \`O\`–\`T\` MUST exist inside the matching \`.zip\` file at the root level with an exact case-sensitive match.
 
 ---
 ### 6. HYPER-REALISTIC SVG DIAGRAM STANDARDS (ZERO ERRORS)
-For EVERY question, option, or explanation that contains a figure/graph/circuit/apparatus in the uploaded PDF/image:
+For EVERY question, option, or explanation that contains a figure/graph/geometry/diagram in the uploaded PDF/image:
 - Recreate the diagram as a clean, publication-grade, technically accurate **SVG** with:
   - Soft shaded card backdrop (\`linearGradient\` background, rounded corners, crisp border) and namespaced \`<defs>\` IDs prefixed by \`<Question_ID>\` (e.g., \`id='q021-bg'\`).
-  - Accurate physics symbols (resistors, batteries with exact \`+\` long / \`−\` short thick plate polarity, diodes with exact anode/cathode orientation matching the source, ground symbols, vectors, axes with arrowheads, shaded areas under curves, lenses/rays, vernier/screw gauge scales, etc.).
-  - Crisp typography (\`Segoe UI, Arial, sans-serif\` / \`Georgia, serif\`), properly aligned labels, zero overlapping text, and zero disconnected wires/lines.
+  - Accurate technical notation (${
+    subject === "Mathematics"
+      ? "Cartesian/3D coordinate axes with arrowheads, conics, shaded bounded regions, Venn diagrams, vectors, geometric vertices/angles, and probability trees"
+      : "resistors, batteries with exact + long / − short thick plate polarity, diodes with exact anode/cathode orientation, vectors, axes with arrowheads, shaded areas under curves, lenses/rays, vernier/screw gauge scales"
+  }).
+  - Crisp typography (\`Segoe UI, Arial, sans-serif\` / \`Georgia, serif\`), properly aligned labels, zero overlapping text, and zero disconnected lines.
   - Valid standalone XML (\`xmlns='http://www.w3.org/2000/svg'\`, explicit \`viewBox\`, \`width\`, \`height\`, every tag closed, no unescaped \`&\` or \`<\` in text).
 - If \`.png\` is requested instead of \`.svg\`, auto-convert each SVG to high-DPI PNG (2x scale) inside the Colab script before zipping into the matching \`.zip\`, and use \`.png\` filenames in the Excel sheet.
 
 ---
-### 7. MANDATORY PHYSICS & ANSWER VERIFICATION
+### 7. MANDATORY ${subject.toUpperCase()} & ANSWER VERIFICATION
 Before writing the final code:
 - Independently solve and mathematically double-check EVERY single question from first principles (do NOT blindly trust printed keys if inconsistent).
-- Verify diode orientations, battery polarities, circuit loops, unit conversions, signs, and option order \`(1)->A, (2)->B, (3)->C, (4)->D\`.
+- Verify ${
+    subject === "Mathematics"
+      ? "domains, limits, integration bounds, determinant signs, combinatorial counts, vector/3D projections, and option order (1)->A, (2)->B, (3)->C, (4)->D"
+      : "diode orientations, battery polarities, circuit loops, unit conversions, signs, and option order (1)->A, (2)->B, (3)->C, (4)->D"
+  }.
 
 ---
 ### 8. REQUIRED OUTPUT FORMAT
@@ -1696,7 +2024,7 @@ export function buildColabPythonScript(
   const svgsJson = JSON.stringify(svgs, null, 2);
 
   return `# ==============================================================================
-# JEE MAIN PHYSICS WORK ORDER GENERATOR (${topic} | ${difficultyMode} | ${actualStartId}-${actualEndId})
+# JEE MAIN ${getSubjectForTopic(topic).toUpperCase()} WORK ORDER GENERATOR (${topic} | ${difficultyMode} | ${actualStartId}-${actualEndId})
 # Copy & run this entire cell in Google Colab to build & auto-download:
 #   1. ${xlsxFilename} (Sheet: 'Template', 21 verified columns A-U)
 #   2. ${zipFilename} (Exact matching filename with ${Object.keys(svgs).length} diagrams in .${diagramFormat} format)
@@ -1738,9 +2066,9 @@ for idx, r in enumerate(ROWS, start=2):
     if r[0] not in unique_qids:
         unique_qids.append(r[0])
     assert r[1] == "JEE Main", f"Row {idx}: Invalid Course '{r[1]}'"
-    assert r[2] == "Physics", f"Row {idx}: Invalid Subject '{r[2]}'"
+    assert r[2] in ("Physics", "Mathematics"), f"Row {idx}: Invalid Subject '{r[2]}'"
     assert r[3] == "", f"Row {idx}: Sub_Subject must be empty string"
-    assert r[4] in APPROVED_TOPICS, f"Row {idx}: Topic '{r[4]}' not in 20 approved topics"
+    assert r[4] in APPROVED_TOPICS, f"Row {idx}: Topic '{r[4]}' not in approved Physics/Mathematics topics"
     assert r[5] in ("Easy", "Medium", "Hard"), f"Row {idx}: Invalid Difficulty '{r[5]}'"
     assert r[6] in ("en", "hi"), f"Row {idx}: Invalid Language '{r[6]}'"
     assert r[12] in ("A", "B", "C", "D"), f"Row {idx}: Invalid Correct_Ans '{r[12]}'"

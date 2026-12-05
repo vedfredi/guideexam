@@ -1,0 +1,280 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Marker document granting Portal Admin privileges to a verified Firebase user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["admin"] },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "grantedBy", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII team profile for a portal user (PII like email is isolated in users/{userId}/private/info).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 48, "pattern": "^[a-z0-9_.\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "contributor"] },
+        "active": { "type": "boolean" },
+        "ratePerQuestion": { "type": "number" },
+        "ratePerChapter": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR", "USD"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document for a portal user, accessible only by the owner or an Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "PortalGlobalSettings": {
+      "title": "PortalGlobalSettings",
+      "description": "Global fixed question-set rules and next global Question_ID sequence.",
+      "type": "object",
+      "properties": {
+        "targetSetSize": { "type": "number" },
+        "lockSetSize": { "type": "boolean" },
+        "nextGlobalStartId": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z]{1,4}[0-9]{1,6}$" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetSetSize", "lockSetSize", "nextGlobalStartId", "updatedBy", "updatedAt"]
+    },
+    "TopicAssignment": {
+      "title": "TopicAssignment",
+      "description": "JEE Main Physics chapter assignment with strict fixed question count and terminal completion state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "course": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "topic": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "difficultyMode": { "type": "string", "enum": ["Easy", "Medium", "Hard", "Mixed 20/60/20"] },
+        "languageMode": { "type": "string", "enum": ["en", "en+hi"] },
+        "targetSetSize": { "type": "number" },
+        "status": { "type": "string", "enum": ["assigned", "completed"] },
+        "assignedBy": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "assignedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "completedArchiveId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "completedBaseName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "completedQuestionRange": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "submittedQuestionCount": { "type": "number" },
+        "reviewStatus": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "reviewComment": { "type": "string", "maxLength": 600 },
+        "reviewedBy": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "rejectionCount": { "type": "number" },
+        "payoutStatus": { "type": "string", "enum": ["unpaid", "paid"] },
+        "paidAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "username", "displayName", "topic", "difficultyMode", "languageMode", "targetSetSize", "status", "assignedBy", "assignedAt", "updatedAt"]
+    },
+    "GeneratedArchive": {
+      "title": "GeneratedArchive",
+      "description": "Metadata for a completed and shared Physics question set bundle (matching .xlsx and .zip generated client-side from payload chunks).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "baseName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "xlsxFilename": { "type": "string", "minLength": 1, "maxLength": 190 },
+        "zipFilename": { "type": "string", "minLength": 1, "maxLength": 190 },
+        "topic": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "difficultyMode": { "type": "string", "enum": ["Easy", "Medium", "Hard", "Mixed 20/60/20"] },
+        "startId": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z]{1,4}[0-9]{1,6}$" },
+        "endId": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z]{1,4}[0-9]{1,6}$" },
+        "uniqueQuestionCount": { "type": "number" },
+        "svgCount": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "source": { "type": "string", "enum": ["studio", "telegram"] },
+        "createdByUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUsername": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "sharedWithAdmin": { "type": "boolean" },
+        "sharedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "baseName", "xlsxFilename", "zipFilename", "topic", "difficultyMode", "startId", "endId", "uniqueQuestionCount", "svgCount", "chunkCount", "source", "createdByUserId", "createdByUsername", "createdByName", "sharedWithAdmin", "createdAt", "updatedAt"]
+    },
+    "ArchivePayloadChunk": {
+      "title": "ArchivePayloadChunk",
+      "description": "Subcollection chunk storing bounded slices of QuestionRow objects or standalone SVG XML strings for an archive.",
+      "type": "object",
+      "properties": {
+        "archiveId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["questions", "svgs"] },
+        "index": { "type": "number" },
+        "questions": { "type": "array" },
+        "svgs": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["archiveId", "createdByUserId", "kind", "index", "createdAt"]
+    },
+    "WorkspaceDraft": {
+      "title": "WorkspaceDraft",
+      "description": "In-progress contributor workspace metadata synced live to the Admin Panel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "topic": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "difficultyMode": { "type": "string", "enum": ["Easy", "Medium", "Hard", "Mixed 20/60/20"] },
+        "startId": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "endId": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "uniqueQuestionCount": { "type": "number" },
+        "targetSetSize": { "type": "number" },
+        "svgCount": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "username", "displayName", "topic", "difficultyMode", "startId", "endId", "uniqueQuestionCount", "targetSetSize", "svgCount", "chunkCount", "createdAt", "updatedAt"]
+    },
+    "DraftPayloadChunk": {
+      "title": "DraftPayloadChunk",
+      "description": "Subcollection chunk storing bounded slices of in-progress QuestionRow objects or SVGs for a WorkspaceDraft.",
+      "type": "object",
+      "properties": {
+        "draftId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["questions", "svgs"] },
+        "index": { "type": "number" },
+        "questions": { "type": "array" },
+        "svgs": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["draftId", "userId", "kind", "index", "updatedAt"]
+    },
+    "ChapterIssueRequest": {
+      "title": "ChapterIssueRequest",
+      "description": "Contributor correction request when a chapter assignment has an issue.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "assignmentId": { "type": "string", "maxLength": 128 },
+        "topic": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "issueType": { "type": "string", "enum": ["wrong_chapter", "reopen_completed", "reassign_topic", "other"] },
+        "requestedTopic": { "type": "string", "maxLength": 100 },
+        "reason": { "type": "string", "minLength": 4, "maxLength": 600 },
+        "status": { "type": "string", "enum": ["pending", "approved_reopened", "approved_reassigned", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "adminNote": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "userId", "username", "displayName", "topic", "issueType", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "ActivityLogEntry": {
+      "title": "ActivityLogEntry",
+      "description": "Append-only audit log recording portal user and admin actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "contributor"] },
+        "action": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "chapter": { "type": "string", "maxLength": 120 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "username", "displayName", "role", "action", "summary", "createdAt"]
+    },
+    "CatalogChapter": {
+      "title": "CatalogChapter",
+      "description": "Admin-managed Course > Subject > Chapter catalog entry synced in real time across the portal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "course": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "chapter": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "code": { "type": "string", "maxLength": 24 },
+        "defaultHardSetSize": { "type": "number" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "course", "subject", "chapter", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role directory. Bootstrapped admin email dr.fredibar@gmail.com can manage admin records."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII team member profiles (usernames, display names, active status)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII storage (email) restricted strictly to owner or Admin."
+    },
+    "/portalSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PortalGlobalSettings" },
+      "description": "Global set rules and sequential Question_ID tracker (docId: global)."
+    },
+    "/assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/TopicAssignment" },
+      "description": "Physics chapter assignments across all contributors with strict completion locking."
+    },
+    "/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/GeneratedArchive" },
+      "description": "Completed and shared Physics question set metadata."
+    },
+    "/archives/{archiveId}/payloads/{chunkId}": {
+      "schema": { "$ref": "#/entities/ArchivePayloadChunk" },
+      "description": "Bounded question and SVG payload chunks belonging to an archive."
+    },
+    "/workspaceDrafts/{draftId}": {
+      "schema": { "$ref": "#/entities/WorkspaceDraft" },
+      "description": "In-progress contributor workspace progress synced live to Admin."
+    },
+    "/workspaceDrafts/{draftId}/payloads/{chunkId}": {
+      "schema": { "$ref": "#/entities/DraftPayloadChunk" },
+      "description": "Bounded question and SVG payload chunks belonging to an in-progress draft."
+    },
+    "/issueRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ChapterIssueRequest" },
+      "description": "Contributor chapter correction requests reviewed by Admin."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLogEntry" },
+      "description": "Append-only activity log for Admin audit trail."
+    },
+    "/catalogChapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/CatalogChapter" },
+      "description": "Admin-managed Course > Subject > Chapter catalog entries readable by verified portal users."
+    }
+  }
+}

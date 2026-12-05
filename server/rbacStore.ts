@@ -232,9 +232,21 @@ export function sanitizeUser(u: PortalUser): SafePortalUser {
   };
 }
 
+let lastStoreMtimeMs = 0;
+
+function pruneOrphanedActiveAssignments(): boolean {
+  const validUserIds = new Set(state.users.map((u) => u.id));
+  const before = state.assignments.length;
+  state.assignments = state.assignments.filter(
+    (a) => a.status === "completed" || validUserIds.has(a.userId)
+  );
+  return state.assignments.length !== before;
+}
+
 function loadStoreFromDisk(): void {
   try {
     if (!fs.existsSync(RBAC_STORE_PATH)) return;
+    const stat = fs.statSync(RBAC_STORE_PATH);
     const raw = fs.readFileSync(RBAC_STORE_PATH, "utf8");
     const parsed = JSON.parse(raw) as Partial<PersistedRbacState>;
     if (Array.isArray(parsed.users)) {
@@ -255,17 +267,45 @@ function loadStoreFromDisk(): void {
         botUsername: String(parsed.settings.botUsername || ""),
       };
     }
+    lastStoreMtimeMs = stat.mtimeMs;
+    if (pruneOrphanedActiveAssignments()) {
+      saveStoreToDisk();
+    }
+  } catch (err: unknown) {
+    console.error("[rbacStore] Failed loading RBAC store from disk:", err);
+  }
+}
+
+export function syncStoreFromDiskIfChanged(): void {
+  try {
+    if (!fs.existsSync(RBAC_STORE_PATH)) return;
+    const stat = fs.statSync(RBAC_STORE_PATH);
+    if (stat.mtimeMs > lastStoreMtimeMs) {
+      loadStoreFromDisk();
+    }
   } catch {
-    // non-fatal load failure
+    // non-fatal stat error
   }
 }
 
 function saveStoreToDisk(): void {
   try {
     ensureDataDirExists();
-    fs.writeFileSync(RBAC_STORE_PATH, JSON.stringify(state, null, 2), "utf8");
-  } catch {
-    // non-fatal save failure
+    const serialized = JSON.stringify(state, null, 2);
+    const tmpPath = `${RBAC_STORE_PATH}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, "utf8");
+      fs.renameSync(tmpPath, RBAC_STORE_PATH);
+    } catch {
+      fs.writeFileSync(RBAC_STORE_PATH, serialized, "utf8");
+    }
+    try {
+      lastStoreMtimeMs = fs.statSync(RBAC_STORE_PATH).mtimeMs;
+    } catch {
+      // ignore stat failure
+    }
+  } catch (err: unknown) {
+    console.error("[rbacStore] Failed saving RBAC store to disk:", err);
   }
 }
 
@@ -634,6 +674,10 @@ export function deleteContributorUser(userId: string): SafePortalUser {
   }
   const removed = sanitizeUser(state.users[idx]);
   state.users.splice(idx, 1);
+  // Remove active (unfinished) assignments belonging to the deleted contributor so no ghost tasks remain
+  state.assignments = state.assignments.filter(
+    (a) => !(a.userId === userId && a.status === "assigned")
+  );
   saveStoreToDisk();
   return removed;
 }
@@ -646,7 +690,10 @@ export function listAssignments(filter?: {
   userId?: string;
   status?: "assigned" | "completed";
 }): TopicAssignment[] {
+  syncStoreFromDiskIfChanged();
+  const validUserIds = new Set(state.users.map((u) => u.id));
   return state.assignments.filter((a) => {
+    if (a.status === "assigned" && !validUserIds.has(a.userId)) return false;
     if (filter?.userId && a.userId !== filter.userId) return false;
     if (filter?.status && a.status !== filter.status) return false;
     return true;
@@ -671,8 +718,9 @@ export function createTopicAssignment(args: {
 }): TopicAssignment {
   const user = state.users.find((u) => u.id === args.userId && u.active);
   if (!user) throw new Error("Target user not found or inactive.");
-  if (!APPROVED_TOPICS.includes(args.topic)) {
-    throw new Error("Invalid approved JEE Main Physics topic.");
+  const cleanTopic = String(args.topic || "").trim();
+  if (!cleanTopic || cleanTopic.length > 160) {
+    throw new Error("Invalid chapter/topic name.");
   }
 
   // Prevent duplicate active assignment of the same topic+difficulty for the same user
@@ -723,11 +771,11 @@ export function createBulkTopicAssignments(args: {
     throw new Error("Select at least one contributor.");
   }
 
-  const validTopics = Array.from(new Set(args.topics)).filter((t) =>
-    APPROVED_TOPICS.includes(t)
-  );
+  const validTopics = Array.from(
+    new Set(args.topics.map((t) => String(t || "").trim()))
+  ).filter((t) => t.length > 0 && t.length <= 160);
   if (validTopics.length === 0) {
-    throw new Error("Select at least one valid JEE Main Physics chapter.");
+    throw new Error("Select at least one valid chapter.");
   }
 
   const targetSize = Math.max(
@@ -876,9 +924,13 @@ export function createIssueRequest(args: {
   if (!cleanReason || cleanReason.length < 4) {
     throw new Error("Please describe what went wrong with this chapter.");
   }
-  if (!APPROVED_TOPICS.includes(args.topic)) {
+  const cleanTopic = String(args.topic || "").trim();
+  if (!cleanTopic || cleanTopic.length > 160) {
     throw new Error("Invalid chapter/topic selected.");
   }
+  const cleanRequestedTopic = args.requestedTopic
+    ? String(args.requestedTopic).trim()
+    : "";
 
   const reqEntry: ChapterIssueRequest = {
     id: `req_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
@@ -886,11 +938,11 @@ export function createIssueRequest(args: {
     username: args.user.username,
     displayName: args.user.displayName,
     assignmentId: args.assignmentId,
-    topic: args.topic,
+    topic: cleanTopic,
     issueType: args.issueType || "wrong_chapter",
     requestedTopic:
-      args.requestedTopic && APPROVED_TOPICS.includes(args.requestedTopic)
-        ? args.requestedTopic
+      cleanRequestedTopic.length > 0 && cleanRequestedTopic.length <= 160
+        ? cleanRequestedTopic
         : undefined,
     reason: cleanReason.slice(0, 600),
     status: "pending",
@@ -940,8 +992,8 @@ export function resolveIssueRequest(args: {
     }
     reqEntry.status = "approved_reopened";
   } else if (args.action === "reassign") {
-    const targetTopic = args.newTopic || reqEntry.requestedTopic;
-    if (!targetTopic || !APPROVED_TOPICS.includes(targetTopic)) {
+    const targetTopic = String(args.newTopic || reqEntry.requestedTopic || "").trim();
+    if (!targetTopic || targetTopic.length > 160) {
       throw new Error("Please select a valid replacement topic to reassign.");
     }
     // Remove or update the erroneous active assignment if present

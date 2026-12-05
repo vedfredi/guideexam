@@ -1,9 +1,11 @@
 import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import {
-  APPROVED_TOPICS,
   DiagramFormat,
   EXCEL_HEADERS,
+  getCourseForTopic,
+  getSubjectForTopic,
+  isKnownCatalogTopic,
   QuestionRow,
 } from "../data/physicsPresets";
 
@@ -52,15 +54,30 @@ export function resequenceDataset(
 ): { questions: QuestionRow[]; svgs: Record<string, string>; endId: string } {
   const { prefix, num: startNum, pad } = parseQuestionId(startId);
 
-  // Map old unique Question_IDs in order of appearance to new sequential Question_IDs
+  // Assign sequential Question_IDs row-by-row.
+  // Only pair a row with the previous row's ID when it is a genuine bilingual partner
+  // (same original Question_ID AND different language, e.g. "en" followed by "hi").
+  // Never collapse two separate "en" questions onto the same Question_ID!
   const oldToNewQid = new Map<string, string>();
+  const rowNewIds: string[] = [];
   let counter = 0;
-  for (const q of questions) {
-    if (!oldToNewQid.has(q.Question_ID)) {
-      oldToNewQid.set(
-        q.Question_ID,
-        formatQuestionId(prefix, startNum + counter, pad)
-      );
+
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    const prev = i > 0 ? questions[i - 1] : null;
+    const isBilingualPartner =
+      Boolean(prev) &&
+      prev!.Question_ID === q.Question_ID &&
+      prev!.Language !== q.Language;
+
+    if (isBilingualPartner && rowNewIds.length > 0) {
+      rowNewIds.push(rowNewIds[rowNewIds.length - 1]);
+    } else {
+      const assignedId = formatQuestionId(prefix, startNum + counter, pad);
+      rowNewIds.push(assignedId);
+      if (q.Question_ID && !oldToNewQid.has(q.Question_ID)) {
+        oldToNewQid.set(q.Question_ID, assignedId);
+      }
       counter++;
     }
   }
@@ -77,7 +94,7 @@ export function resequenceDataset(
   ): string => {
     if (!filename || !filename.trim()) return "";
     const trimmed = filename.trim();
-    if (trimmed.toUpperCase().startsWith(oldQid.toUpperCase())) {
+    if (oldQid && trimmed.toUpperCase().startsWith(oldQid.toUpperCase())) {
       return newQid + trimmed.slice(oldQid.length);
     }
     return trimmed.replace(/^Q\d+/i, newQid);
@@ -86,16 +103,18 @@ export function resequenceDataset(
   const newSvgs: Record<string, string> = {};
   const renamedFileMap = new Map<string, string>();
 
-  const newQuestions = questions.map((q) => {
+  const newQuestions = questions.map((q, idx) => {
     const oldQid = q.Question_ID;
-    const newQid = oldToNewQid.get(oldQid) || oldQid;
+    const newQid = rowNewIds[idx] || oldQid;
 
     const mapField = (val: string) => {
       if (!val) return "";
       const newVal = remapImageFilename(val, oldQid, newQid);
       const oldSvgKey = val.replace(/\.(svg|png)$/i, ".svg");
       const newSvgKey = newVal.replace(/\.(svg|png)$/i, ".svg");
-      renamedFileMap.set(oldSvgKey, newSvgKey);
+      if (!renamedFileMap.has(oldSvgKey)) {
+        renamedFileMap.set(oldSvgKey, newSvgKey);
+      }
       return newVal;
     };
 
@@ -223,23 +242,25 @@ export function validateDataset(
       });
     }
 
-    if (q.Course !== "JEE Main") {
+    const expectedCourse = getCourseForTopic(q.Topic);
+    if (!q.Course || q.Course.trim().length < 2) {
       issues.push({
         rowNumber: rowNum,
         questionId: q.Question_ID,
         column: "Course",
         severity: "error",
-        message: `Course must be exact string 'JEE Main' (found '${q.Course}').`,
+        message: `Course cannot be blank (expected '${expectedCourse}').`,
       });
     }
 
-    if (q.Subject !== "Physics") {
+    const expectedSubject = getSubjectForTopic(q.Topic);
+    if (!q.Subject || q.Subject.trim().length < 2) {
       issues.push({
         rowNumber: rowNum,
         questionId: q.Question_ID,
         column: "Subject",
         severity: "error",
-        message: `Subject must be exact string 'Physics' (found '${q.Subject}').`,
+        message: `Subject cannot be blank (expected '${expectedSubject}' for topic '${q.Topic}').`,
       });
     }
 
@@ -253,13 +274,21 @@ export function validateDataset(
       });
     }
 
-    if (!APPROVED_TOPICS.includes(q.Topic as (typeof APPROVED_TOPICS)[number])) {
+    if (!q.Topic || q.Topic.trim().length < 2) {
       issues.push({
         rowNumber: rowNum,
         questionId: q.Question_ID,
         column: "Topic",
         severity: "error",
-        message: `Topic '${q.Topic}' is not in the 14 approved GuideExam.pdf topics.`,
+        message: `Topic cannot be blank.`,
+      });
+    } else if (!isKnownCatalogTopic(q.Topic)) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Topic",
+        severity: "warning",
+        message: `Topic '${q.Topic}' is a custom chapter not yet listed in the Course Catalog.`,
       });
     }
 
@@ -481,9 +510,10 @@ export function downloadExcelWorkbook(
 }
 
 async function svgToPngBlob(svgXml: string, scale = 2): Promise<Blob> {
+  const safeSvgXml = sanitizeSvgXml(svgXml) || svgXml;
   return new Promise((resolve, reject) => {
     const parser = new DOMParser();
-    const doc = parser.parseFromString(svgXml, "image/svg+xml");
+    const doc = parser.parseFromString(safeSvgXml, "image/svg+xml");
     const svgEl = doc.documentElement;
     let width = parseFloat(svgEl.getAttribute("width") || "400");
     let height = parseFloat(svgEl.getAttribute("height") || "240");
@@ -496,7 +526,7 @@ async function svgToPngBlob(svgXml: string, scale = 2): Promise<Blob> {
       }
     }
 
-    const svgBlob = new Blob([svgXml], {
+    const svgBlob = new Blob([safeSvgXml], {
       type: "image/svg+xml;charset=utf-8",
     });
     const url = URL.createObjectURL(svgBlob);
@@ -580,6 +610,9 @@ export function sanitizeSvgXml(rawSvg: string): string {
       "video",
       "link",
       "meta",
+      "animate",
+      "set",
+      "feimage",
     ]);
     const walk = (el: Element) => {
       const children = Array.from(el.children);
@@ -598,6 +631,13 @@ export function sanitizeSvgXml(rawSvg: string): string {
         } else if (
           (name === "href" || name === "xlink:href" || name === "src") &&
           !val.startsWith("#")
+        ) {
+          el.removeAttribute(attr.name);
+        } else if (
+          name === "style" &&
+          (val.includes("url(") ||
+            val.includes("javascript:") ||
+            val.includes("expression("))
         ) {
           el.removeAttribute(attr.name);
         }

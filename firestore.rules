@@ -1,0 +1,734 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // PILLAR 0: GLOBAL DEFAULT-DENY SAFETY NET
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'dr.fredibar@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidQuestionId(qid) {
+      return qid is string && qid.size() >= 2 && qid.size() <= 16 && qid.matches('^[A-Z]{1,4}[0-9]{1,6}$');
+    }
+
+    function isValidDifficulty(diff) {
+      return diff in ['Easy', 'Medium', 'Hard', 'Mixed 20/60/20'];
+    }
+
+    function isValidLanguage(lang) {
+      return lang in ['en', 'en+hi'];
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (PILLAR 2: ANTI-UPDATE-GAP)
+    // =========================================================================
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'role', 'grantedBy', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'role', 'grantedBy', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.role == 'admin' &&
+        isValidString(data.grantedBy, 1, 128) &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'username', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'username', 'displayName', 'role', 'active',
+          'ratePerQuestion', 'ratePerChapter', 'currency',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        isValidString(data.username, 2, 48) &&
+        data.username.matches('^[a-z0-9_.\\-]+$') &&
+        isValidString(data.displayName, 1, 80) &&
+        data.role in ['admin', 'contributor'] &&
+        data.active is bool &&
+        (!('ratePerQuestion' in data) || (data.ratePerQuestion is number && data.ratePerQuestion >= 0 && data.ratePerQuestion <= 100000)) &&
+        (!('ratePerChapter' in data) || (data.ratePerChapter is number && data.ratePerChapter >= 0 && data.ratePerChapter <= 1000000)) &&
+        (!('currency' in data) || data.currency in ['INR', 'USD']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        isValidString(data.email, 3, 160) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPortalSettings(data) {
+      return data.keys().hasAll(['targetSetSize', 'lockSetSize', 'nextGlobalStartId', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['targetSetSize', 'lockSetSize', 'nextGlobalStartId', 'updatedBy', 'updatedAt']) &&
+        data.targetSetSize is int &&
+        data.targetSetSize >= 1 &&
+        data.targetSetSize <= 200 &&
+        data.lockSetSize is bool &&
+        isValidQuestionId(data.nextGlobalStartId) &&
+        isValidString(data.updatedBy, 1, 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAssignment(data, assignmentId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'username', 'displayName', 'topic',
+          'difficultyMode', 'languageMode', 'targetSetSize', 'status',
+          'assignedBy', 'assignedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'username', 'displayName', 'course', 'subject', 'topic',
+          'difficultyMode', 'languageMode', 'targetSetSize', 'status',
+          'assignedBy', 'assignedAt', 'updatedAt',
+          'completedAt', 'completedArchiveId', 'completedBaseName', 'completedQuestionRange',
+          'submittedQuestionCount', 'reviewStatus', 'reviewComment', 'reviewedBy',
+          'reviewedAt', 'rejectionCount', 'payoutStatus', 'paidAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == assignmentId &&
+        isValidId(data.userId) &&
+        isValidString(data.username, 1, 48) &&
+        isValidString(data.displayName, 1, 80) &&
+        (!('course' in data) || isValidString(data.course, 2, 60)) &&
+        (!('subject' in data) || isValidString(data.subject, 2, 60)) &&
+        isValidString(data.topic, 2, 100) &&
+        isValidDifficulty(data.difficultyMode) &&
+        isValidLanguage(data.languageMode) &&
+        data.targetSetSize is int &&
+        data.targetSetSize >= 1 &&
+        data.targetSetSize <= 200 &&
+        data.status in ['assigned', 'completed'] &&
+        isValidString(data.assignedBy, 1, 80) &&
+        data.assignedAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('completedAt' in data) || data.completedAt is timestamp) &&
+        (!('completedArchiveId' in data) || isValidId(data.completedArchiveId)) &&
+        (!('completedBaseName' in data) || isValidString(data.completedBaseName, 1, 160)) &&
+        (!('completedQuestionRange' in data) || isValidString(data.completedQuestionRange, 1, 40)) &&
+        (!('submittedQuestionCount' in data) || (data.submittedQuestionCount is int && data.submittedQuestionCount >= 1 && data.submittedQuestionCount <= 200)) &&
+        (!('reviewStatus' in data) || data.reviewStatus in ['pending_review', 'approved', 'rejected']) &&
+        (!('reviewComment' in data) || isValidString(data.reviewComment, 0, 600)) &&
+        (!('reviewedBy' in data) || isValidString(data.reviewedBy, 1, 80)) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        (!('rejectionCount' in data) || (data.rejectionCount is int && data.rejectionCount >= 0 && data.rejectionCount <= 50)) &&
+        (!('payoutStatus' in data) || data.payoutStatus in ['unpaid', 'paid']) &&
+        (!('paidAt' in data) || data.paidAt is timestamp);
+    }
+
+    function isValidArchive(data, archiveId) {
+      return data.keys().hasAll([
+          'id', 'baseName', 'xlsxFilename', 'zipFilename', 'topic',
+          'difficultyMode', 'startId', 'endId', 'uniqueQuestionCount',
+          'svgCount', 'chunkCount', 'source', 'createdByUserId',
+          'createdByUsername', 'createdByName', 'sharedWithAdmin',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'baseName', 'xlsxFilename', 'zipFilename', 'topic',
+          'difficultyMode', 'startId', 'endId', 'uniqueQuestionCount',
+          'svgCount', 'chunkCount', 'source', 'createdByUserId',
+          'createdByUsername', 'createdByName', 'assignmentId',
+          'sharedWithAdmin', 'sharedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == archiveId &&
+        isValidString(data.baseName, 1, 180) &&
+        isValidString(data.xlsxFilename, 1, 190) &&
+        isValidString(data.zipFilename, 1, 190) &&
+        isValidString(data.topic, 2, 100) &&
+        isValidDifficulty(data.difficultyMode) &&
+        isValidQuestionId(data.startId) &&
+        isValidQuestionId(data.endId) &&
+        data.uniqueQuestionCount is int &&
+        data.uniqueQuestionCount >= 1 &&
+        data.uniqueQuestionCount <= 200 &&
+        data.svgCount is int &&
+        data.svgCount >= 0 &&
+        data.svgCount <= 400 &&
+        data.chunkCount is int &&
+        data.chunkCount >= 1 &&
+        data.chunkCount <= 40 &&
+        data.source in ['studio', 'telegram'] &&
+        isValidId(data.createdByUserId) &&
+        isValidString(data.createdByUsername, 1, 48) &&
+        isValidString(data.createdByName, 1, 80) &&
+        (!('assignmentId' in data) || isValidString(data.assignmentId, 0, 128)) &&
+        data.sharedWithAdmin is bool &&
+        (!('sharedAt' in data) || data.sharedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidArchiveChunk(data, archiveId) {
+      return data.keys().hasAll(['archiveId', 'createdByUserId', 'kind', 'index', 'createdAt']) &&
+        data.keys().hasOnly(['archiveId', 'createdByUserId', 'kind', 'index', 'questions', 'svgs', 'createdAt']) &&
+        isValidId(data.archiveId) &&
+        data.archiveId == archiveId &&
+        isValidId(data.createdByUserId) &&
+        data.kind in ['questions', 'svgs'] &&
+        data.index is int &&
+        data.index >= 0 &&
+        data.index <= 40 &&
+        data.createdAt is timestamp &&
+        (
+          (data.kind == 'questions' &&
+            'questions' in data &&
+            data.questions is list &&
+            data.questions.size() >= 1 &&
+            data.questions.size() <= 25 &&
+            data.questions[0] is map) ||
+          (data.kind == 'svgs' &&
+            'svgs' in data &&
+            data.svgs is map &&
+            data.svgs.size() <= 20)
+        );
+    }
+
+    function isValidWorkspaceDraft(data, draftId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'username', 'displayName', 'topic',
+          'difficultyMode', 'startId', 'endId', 'uniqueQuestionCount',
+          'targetSetSize', 'svgCount', 'chunkCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'username', 'displayName', 'assignmentId', 'topic',
+          'difficultyMode', 'startId', 'endId', 'uniqueQuestionCount',
+          'targetSetSize', 'svgCount', 'chunkCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == draftId &&
+        isValidId(data.userId) &&
+        isValidString(data.username, 1, 48) &&
+        isValidString(data.displayName, 1, 80) &&
+        (!('assignmentId' in data) || isValidString(data.assignmentId, 0, 128)) &&
+        isValidString(data.topic, 2, 100) &&
+        isValidDifficulty(data.difficultyMode) &&
+        isValidString(data.startId, 1, 16) &&
+        isValidString(data.endId, 1, 16) &&
+        data.uniqueQuestionCount is int &&
+        data.uniqueQuestionCount >= 1 &&
+        data.uniqueQuestionCount <= 200 &&
+        data.targetSetSize is int &&
+        data.targetSetSize >= 1 &&
+        data.targetSetSize <= 200 &&
+        data.svgCount is int &&
+        data.svgCount >= 0 &&
+        data.svgCount <= 400 &&
+        data.chunkCount is int &&
+        data.chunkCount >= 1 &&
+        data.chunkCount <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDraftChunk(data, draftId) {
+      return data.keys().hasAll(['draftId', 'userId', 'kind', 'index', 'updatedAt']) &&
+        data.keys().hasOnly(['draftId', 'userId', 'kind', 'index', 'questions', 'svgs', 'updatedAt']) &&
+        isValidId(data.draftId) &&
+        data.draftId == draftId &&
+        isValidId(data.userId) &&
+        data.kind in ['questions', 'svgs'] &&
+        data.index is int &&
+        data.index >= 0 &&
+        data.index <= 40 &&
+        data.updatedAt is timestamp &&
+        (
+          (data.kind == 'questions' &&
+            'questions' in data &&
+            data.questions is list &&
+            data.questions.size() >= 1 &&
+            data.questions.size() <= 25 &&
+            data.questions[0] is map) ||
+          (data.kind == 'svgs' &&
+            'svgs' in data &&
+            data.svgs is map &&
+            data.svgs.size() <= 20)
+        );
+    }
+
+    function isValidIssueRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'username', 'displayName', 'topic',
+          'issueType', 'reason', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'username', 'displayName', 'assignmentId', 'topic',
+          'issueType', 'requestedTopic', 'reason', 'status',
+          'createdAt', 'updatedAt', 'resolvedAt', 'adminNote'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == requestId &&
+        isValidId(data.userId) &&
+        isValidString(data.username, 1, 48) &&
+        isValidString(data.displayName, 1, 80) &&
+        (!('assignmentId' in data) || isValidString(data.assignmentId, 0, 128)) &&
+        isValidString(data.topic, 2, 100) &&
+        data.issueType in ['wrong_chapter', 'reopen_completed', 'reassign_topic', 'other'] &&
+        (!('requestedTopic' in data) || isValidString(data.requestedTopic, 0, 100)) &&
+        isValidString(data.reason, 4, 600) &&
+        data.status in ['pending', 'approved_reopened', 'approved_reassigned', 'resolved'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('resolvedAt' in data) || data.resolvedAt is timestamp) &&
+        (!('adminNote' in data) || isValidString(data.adminNote, 0, 400));
+    }
+
+    function isValidActivityLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'username', 'displayName', 'role', 'action', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'username', 'displayName', 'role', 'action', 'summary', 'chapter', 'details', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == logId &&
+        isValidId(data.userId) &&
+        isValidString(data.username, 1, 48) &&
+        isValidString(data.displayName, 1, 80) &&
+        data.role in ['admin', 'contributor'] &&
+        isValidString(data.action, 2, 48) &&
+        isValidString(data.summary, 1, 260) &&
+        (!('chapter' in data) || isValidString(data.chapter, 0, 120)) &&
+        (!('details' in data) || isValidString(data.details, 0, 400)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCatalogChapter(data, chapterId) {
+      return data.keys().hasAll([
+          'id', 'course', 'subject', 'chapter', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'course', 'subject', 'chapter', 'code', 'defaultHardSetSize',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == chapterId &&
+        isValidString(data.course, 2, 60) &&
+        isValidString(data.subject, 2, 60) &&
+        isValidString(data.chapter, 2, 100) &&
+        (!('code' in data) || isValidString(data.code, 0, 24)) &&
+        (!('defaultHardSetSize' in data) || (data.defaultHardSetSize is int && data.defaultHardSetSize >= 1 && data.defaultHardSetSize <= 200)) &&
+        isValidString(data.createdBy, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // CONNECTION CHECK COLLECTION
+    // =========================================================================
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // =========================================================================
+    // ADMINS COLLECTION
+    // =========================================================================
+    match /admins/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidAdminRecord(incoming(), userId) &&
+        incoming().grantedAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(userId) && isBootstrappedAdmin();
+    }
+
+    // =========================================================================
+    // USERS (NON-PII PROFILE) & ISOLATED PRIVATE PII SUBCOLLECTION
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (isOwner(userId) &&
+            incoming().active == true &&
+            !('ratePerQuestion' in incoming()) &&
+            !('ratePerChapter' in incoming()) &&
+            !('currency' in incoming()) &&
+            (incoming().role == 'contributor' || isAdmin())) ||
+          isAdmin()
+        );
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(userId) && existing().role != 'admin' && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isVerified() && isValidId(userId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isVerified() &&
+          isValidId(userId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin());
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
+          (isOwner(userId) || isAdmin());
+        allow delete: if isVerified() && isValidId(userId) && docId == 'info' && isAdmin();
+      }
+    }
+
+    // =========================================================================
+    // PORTAL GLOBAL SETTINGS
+    // =========================================================================
+    match /portalSettings/{settingId} {
+      allow get: if isVerified() && settingId == 'global';
+      allow list: if false;
+      allow create: if isVerified() &&
+        settingId == 'global' &&
+        isValidPortalSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerified() &&
+        settingId == 'global' &&
+        isValidPortalSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().targetSetSize == existing().targetSetSize &&
+            incoming().lockSetSize == existing().lockSetSize &&
+            incoming().updatedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['nextGlobalStartId', 'updatedBy', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // TOPIC ASSIGNMENTS (TIERED UPDATES + TERMINAL STATE LOCK + ATOMIC COMPLETION)
+    // =========================================================================
+    match /assignments/{assignmentId} {
+      allow get: if isVerified() &&
+        isValidId(assignmentId) &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isVerified() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(assignmentId) &&
+        isValidAssignment(incoming(), assignmentId) &&
+        incoming().status == 'assigned' &&
+        incoming().assignedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid &&
+            !('reviewStatus' in incoming()) &&
+            !('reviewComment' in incoming()) &&
+            !('reviewedBy' in incoming()) &&
+            !('reviewedAt' in incoming()) &&
+            !('payoutStatus' in incoming()) &&
+            !('paidAt' in incoming()))
+        );
+      allow update: if isVerified() &&
+        isValidId(assignmentId) &&
+        isValidAssignment(incoming(), assignmentId) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().assignedAt == existing().assignedAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Admin full override (approve work, reject with comment & send back, mark paid, reopen, reassign)
+          isAdmin() ||
+          // Contributor Action: Submit Active Assignment for Admin Review (Terminal State Lock + Atomic Archive Check)
+          (existing().userId == request.auth.uid &&
+            existing().status == 'assigned' &&
+            incoming().status == 'completed' &&
+            (!('reviewStatus' in incoming()) || incoming().reviewStatus == 'pending_review') &&
+            (!('payoutStatus' in incoming()) || incoming().payoutStatus == 'unpaid') &&
+            incoming().topic == existing().topic &&
+            incoming().targetSetSize == existing().targetSetSize &&
+            'completedArchiveId' in incoming() &&
+            'completedAt' in incoming() &&
+            incoming().completedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'difficultyMode', 'reviewStatus', 'submittedQuestionCount', 'payoutStatus',
+              'completedAt', 'completedArchiveId', 'completedBaseName',
+              'completedQuestionRange', 'updatedAt'
+            ]) &&
+            existsAfter(/databases/$(database)/documents/archives/$(incoming().completedArchiveId)))
+        );
+      allow delete: if isVerified() &&
+        isValidId(assignmentId) &&
+        ((existing().userId == request.auth.uid && existing().status == 'assigned') || isAdmin());
+    }
+
+    // =========================================================================
+    // GENERATED ARCHIVES & MASTER-GATED PAYLOAD CHUNKS
+    // =========================================================================
+    match /archives/{archiveId} {
+      allow get: if isVerified() &&
+        isValidId(archiveId) &&
+        (existing().sharedWithAdmin == true || existing().createdByUserId == request.auth.uid || isAdmin());
+      allow list: if isVerified() &&
+        (existing().sharedWithAdmin == true || existing().createdByUserId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(archiveId) &&
+        isValidArchive(incoming(), archiveId) &&
+        incoming().createdByUserId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (!('sharedAt' in incoming()) || incoming().sharedAt == request.time);
+      allow update: if isVerified() &&
+        isValidId(archiveId) &&
+        isValidArchive(incoming(), archiveId) &&
+        incoming().id == existing().id &&
+        incoming().createdByUserId == existing().createdByUserId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          // Contributor Action: Mark bundle shared with Admin
+          (existing().createdByUserId == request.auth.uid &&
+            incoming().sharedWithAdmin == true &&
+            'sharedAt' in incoming() &&
+            incoming().sharedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['sharedWithAdmin', 'sharedAt', 'updatedAt']))
+        );
+      allow delete: if isVerified() &&
+        isValidId(archiveId) &&
+        (existing().createdByUserId == request.auth.uid || isAdmin());
+
+      match /payloads/{chunkId} {
+        allow get: if isVerified() &&
+          isValidId(archiveId) &&
+          isValidId(chunkId) &&
+          (
+            isAdmin() ||
+            get(/databases/$(database)/documents/archives/$(archiveId)).data.sharedWithAdmin == true ||
+            get(/databases/$(database)/documents/archives/$(archiveId)).data.createdByUserId == request.auth.uid
+          );
+        allow list: if isVerified() &&
+          isValidId(archiveId) &&
+          (
+            isAdmin() ||
+            get(/databases/$(database)/documents/archives/$(archiveId)).data.sharedWithAdmin == true ||
+            get(/databases/$(database)/documents/archives/$(archiveId)).data.createdByUserId == request.auth.uid
+          );
+        allow create: if isVerified() &&
+          isValidId(archiveId) &&
+          isValidId(chunkId) &&
+          isValidArchiveChunk(incoming(), archiveId) &&
+          incoming().createdByUserId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/archives/$(archiveId)) &&
+          getAfter(/databases/$(database)/documents/archives/$(archiveId)).data.createdByUserId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerified() &&
+          isValidId(archiveId) &&
+          isValidId(chunkId) &&
+          (existing().createdByUserId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // =========================================================================
+    // LIVE CONTRIBUTOR WORKSPACE DRAFTS & MASTER-GATED PAYLOAD CHUNKS
+    // =========================================================================
+    match /workspaceDrafts/{draftId} {
+      allow get: if isVerified() &&
+        isValidId(draftId) &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isVerified() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(draftId) &&
+        isValidWorkspaceDraft(incoming(), draftId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(draftId) &&
+        isValidWorkspaceDraft(incoming(), draftId) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (existing().userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'assignmentId', 'topic', 'difficultyMode', 'startId', 'endId',
+              'uniqueQuestionCount', 'targetSetSize', 'svgCount', 'chunkCount', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerified() &&
+        isValidId(draftId) &&
+        (existing().userId == request.auth.uid || isAdmin());
+
+      match /payloads/{chunkId} {
+        allow get: if isVerified() &&
+          isValidId(draftId) &&
+          isValidId(chunkId) &&
+          (isAdmin() || get(/databases/$(database)/documents/workspaceDrafts/$(draftId)).data.userId == request.auth.uid);
+        allow list: if isVerified() &&
+          isValidId(draftId) &&
+          (isAdmin() || get(/databases/$(database)/documents/workspaceDrafts/$(draftId)).data.userId == request.auth.uid);
+        allow create: if isVerified() &&
+          isValidId(draftId) &&
+          isValidId(chunkId) &&
+          isValidDraftChunk(incoming(), draftId) &&
+          incoming().userId == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/workspaceDrafts/$(draftId)) &&
+          getAfter(/databases/$(database)/documents/workspaceDrafts/$(draftId)).data.userId == request.auth.uid;
+        allow update: if isVerified() &&
+          isValidId(draftId) &&
+          isValidId(chunkId) &&
+          isValidDraftChunk(incoming(), draftId) &&
+          incoming().draftId == existing().draftId &&
+          incoming().userId == existing().userId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['questions', 'svgs', 'updatedAt']) &&
+          existing().userId == request.auth.uid &&
+          get(/databases/$(database)/documents/workspaceDrafts/$(draftId)).data.userId == request.auth.uid;
+        allow delete: if isVerified() &&
+          isValidId(draftId) &&
+          isValidId(chunkId) &&
+          (existing().userId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // =========================================================================
+    // CHAPTER ISSUE REQUESTS
+    // =========================================================================
+    match /issueRequests/{requestId} {
+      allow get: if isVerified() &&
+        isValidId(requestId) &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isVerified() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(requestId) &&
+        isValidIssueRequest(incoming(), requestId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(requestId) &&
+        isValidIssueRequest(incoming(), requestId) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isVerified() && isValidId(requestId) && isAdmin();
+    }
+
+    // =========================================================================
+    // APPEND-ONLY LIVE ACTIVITY LOG
+    // =========================================================================
+    match /activityLogs/{logId} {
+      allow get: if isVerified() &&
+        isValidId(logId) &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isVerified() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        isValidActivityLog(incoming(), logId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (incoming().role == 'contributor' || isAdmin());
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(logId) && isAdmin();
+    }
+
+    // =========================================================================
+    // ADMIN-MANAGED COURSE > SUBJECT > CHAPTER CATALOG
+    // =========================================================================
+    match /catalogChapters/{chapterId} {
+      allow get: if isVerified() &&
+        isValidId(chapterId) &&
+        (isAdmin() || exists(/databases/$(database)/documents/users/$(request.auth.uid)));
+      allow list: if isVerified() &&
+        request.query.limit <= 500 &&
+        (isAdmin() || exists(/databases/$(database)/documents/users/$(request.auth.uid)));
+      allow create: if isVerified() &&
+        isValidId(chapterId) &&
+        isValidCatalogChapter(incoming(), chapterId) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerified() &&
+        isValidId(chapterId) &&
+        isValidCatalogChapter(incoming(), chapterId) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isVerified() && isValidId(chapterId) && isAdmin();
+    }
+  }
+}

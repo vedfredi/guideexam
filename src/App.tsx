@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import {
   APPROVED_TOPICS,
+  ApprovedSubject,
   ApprovedTopic,
   buildColabPythonScript,
   buildMasterPrompt,
@@ -31,9 +32,17 @@ import {
   DifficultyLevel,
   DifficultyMode,
   EXCEL_HEADERS,
+  getCatalogChaptersFor,
+  getCatalogCourses,
+  getCatalogSubjectsForCourse,
+  getCourseForTopic,
+  getMathWorkOrderCode,
+  getRecommendedSetSize,
+  getSubjectForTopic,
   LanguageMode,
   PRESET_BATCHES,
   QuestionRow,
+  setDynamicCatalogChapters,
 } from "./data/physicsPresets";
 import {
   buildBundleBaseName,
@@ -56,11 +65,37 @@ import {
 import {
   ActivityLogAction,
   ActivityLogEntry,
+  CatalogChapter,
   ChapterIssueRequest,
+  GeneratedArchiveSummary,
   PortalSettingsInfo,
   SafePortalUser,
   TopicAssignment,
+  WorkspaceDraftSummary,
 } from "./types/portalAuth";
+import { onAuthStateChanged, signOut } from "firebase/auth";
+import { auth } from "./firebase";
+import {
+  deleteArchiveInDb,
+  deleteWorkspaceDraftInDb,
+  loadArchivePayloadFromDb,
+  loadWorkspaceDraftPayloadFromDb,
+  markArchiveSharedInDb,
+  recordActivityLogInDb,
+  saveArchiveAndCompleteAssignmentInDb,
+  saveWorkspaceDraftInDb,
+  subscribeActivityLogs,
+  subscribeArchives,
+  subscribeAssignments,
+  subscribeCatalogChapters,
+  subscribeIssueRequests,
+  subscribeOwnUserProfile,
+  subscribePortalSettings,
+  subscribeTeamUsers,
+  subscribeWorkspaceDrafts,
+  syncSignedInUserProfile,
+  updatePortalSettingsInDb,
+} from "./services/firestorePortal";
 import { AuthGate } from "./components/AuthGate";
 import { AdminTeamPanel } from "./components/AdminTeamPanel";
 import { ContributorPanel } from "./components/ContributorPanel";
@@ -139,28 +174,6 @@ interface TelegramAccumulatorSummary {
   updatedAt: string;
 }
 
-interface GeneratedArchiveSummary {
-  id: string;
-  baseName: string;
-  xlsxFilename: string;
-  zipFilename: string;
-  topic: ApprovedTopic;
-  difficultyMode: DifficultyMode;
-  startId: string;
-  endId: string;
-  uniqueQuestionCount: number;
-  svgCount: number;
-  createdAt: string;
-  source: "telegram" | "studio";
-  chatId?: string;
-  senderName?: string;
-  createdByUserId?: string;
-  createdByUsername?: string;
-  createdByName?: string;
-  sharedWithAdmin?: boolean;
-  sharedAt?: string;
-}
-
 function parseCaptionHints(caption: string): {
   topic?: ApprovedTopic;
   difficultyMode?: DifficultyMode;
@@ -219,14 +232,95 @@ function triggerBase64Download(
   URL.revokeObjectURL(url);
 }
 
+const CURRENT_BUILD_ID =
+  typeof __APP_BUILD_ID__ !== "undefined" ? __APP_BUILD_ID__ : "dev";
+
 export default function App() {
-  // Multi-User Session Auth (Bearer token held strictly in JS memory, never localStorage)
+  // Live Build Version & Automatic Shared Portal Update Detection
+  const [latestBuildId, setLatestBuildId] = useState<string | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState<boolean>(false);
+  const [updateBannerSnoozed, setUpdateBannerSnoozed] = useState<boolean>(false);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [versionCheckNote, setVersionCheckNote] = useState<string | null>(null);
+
+  const checkForPortalUpdate = useCallback(async (manual = false) => {
+    if (manual) {
+      setCheckingUpdate(true);
+      setVersionCheckNote(null);
+    }
+    try {
+      const resp = await fetch(`/api/app-version?t=${Date.now()}`, {
+        cache: "no-store",
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        buildId?: string;
+        builtAt?: string;
+        mode?: string;
+      };
+      if (data.buildId) {
+        setLatestBuildId(data.buildId);
+      }
+      const isNewProdBuild =
+        data.mode === "production" &&
+        CURRENT_BUILD_ID !== "dev" &&
+        Boolean(data.buildId) &&
+        data.buildId !== CURRENT_BUILD_ID;
+
+      if (isNewProdBuild) {
+        setUpdateAvailable(true);
+        setUpdateBannerSnoozed(false);
+        if (manual) {
+          setVersionCheckNote(
+            `New build ${data.buildId} is live! Click Refresh Now to load it.`
+          );
+        }
+      } else if (manual) {
+        setVersionCheckNote(
+          data.mode === "production"
+            ? `Up to date (${CURRENT_BUILD_ID}).`
+            : `Running in live preview mode (${CURRENT_BUILD_ID}). Click Share in AI Studio to push changes to the Shared App URL.`
+        );
+      }
+    } catch {
+      if (manual) {
+        setVersionCheckNote("Could not reach version endpoint right now.");
+      }
+    } finally {
+      if (manual) {
+        setCheckingUpdate(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkForPortalUpdate(false);
+    const interval = window.setInterval(() => {
+      void checkForPortalUpdate(false);
+    }, 60_000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        void checkForPortalUpdate(false);
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [checkForPortalUpdate]);
+
+  const handleReloadLatestBuild = () => {
+    window.location.reload();
+  };
+
+  // Firebase Auth Session State
   const [authReady, setAuthReady] = useState<boolean>(false);
-  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
-  const [envAdminPasscodeConfigured, setEnvAdminPasscodeConfigured] =
-    useState<boolean>(false);
-  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<SafePortalUser | null>(null);
+  const loggedInSessionUidRef = useRef<string | null>(null);
 
   // Role-Scoped Assignments, Chapter Issue Requests & Admin Team Overview
   const [activeAssignments, setActiveAssignments] = useState<TopicAssignment[]>(
@@ -249,6 +343,10 @@ export default function App() {
   const [adminActivityLogs, setAdminActivityLogs] = useState<
     ActivityLogEntry[]
   >([]);
+  const [workspaceDrafts, setWorkspaceDrafts] = useState<
+    WorkspaceDraftSummary[]
+  >([]);
+  const [catalogChapters, setCatalogChapters] = useState<CatalogChapter[]>([]);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState<boolean>(false);
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
@@ -357,203 +455,253 @@ export default function App() {
   const authFetch = useCallback(
     async (url: string, init?: RequestInit): Promise<Response> => {
       const headers = new Headers(init?.headers || {});
-      if (authToken) {
-        headers.set("Authorization", `Bearer ${authToken}`);
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        try {
+          const idToken = await fbUser.getIdToken();
+          headers.set("Authorization", `Bearer ${idToken}`);
+        } catch {
+          // token refresh failed
+        }
       }
-      const res = await fetch(url, { ...init, headers });
-      if (res.status === 401 && authToken) {
-        setAuthToken(null);
-        setCurrentUser(null);
-      }
-      return res;
+      return fetch(url, {
+        cache: "no-store",
+        ...init,
+        headers,
+      });
     },
-    [authToken]
+    []
   );
 
-  // Check initial auth status (whether first-run Admin setup is needed)
-  useEffect(() => {
-    const checkStatus = async () => {
-      try {
-        const res = await fetch("/api/auth/status");
-        if (res.ok) {
-          const data = await res.json();
-          setNeedsAdminSetup(Boolean(data.needsAdminSetup));
-          setEnvAdminPasscodeConfigured(Boolean(data.envAdminPasscodeConfigured));
-        }
-      } catch {
-        // silent
-      } finally {
-        setAuthReady(true);
-      }
-    };
-    void checkStatus();
-  }, []);
-
-  const fetchAuthProfileAndAdmin = useCallback(
-    async (overrideToken?: string, overrideRole?: "admin" | "contributor") => {
-      const tok = overrideToken ?? authToken;
-      if (!tok) return;
-      const headers = { Authorization: `Bearer ${tok}` };
-      try {
-        const meRes = await fetch("/api/auth/me", { headers });
-        if (meRes.ok) {
-          const meData = await meRes.json();
-          setCurrentUser(meData.user);
-          const actList: TopicAssignment[] = meData.activeAssignments || [];
-          setActiveAssignments(actList);
-          setCompletedAssignments(meData.completedAssignments || []);
-          setIssueRequests(meData.issueRequests || []);
-          if (meData.portalSettings) {
-            setPortalSettings(meData.portalSettings);
-          }
-          if (meData.adminSetRules) {
-            setNextGlobalStartId(meData.adminSetRules.nextGlobalStartId);
-            if (meData.user?.role === "contributor") {
-              setStartId((prev) =>
-                prev === "Q001" ? meData.adminSetRules.nextGlobalStartId : prev
-              );
-            }
-          }
-          if (meData.user?.role === "contributor") {
-            if (actList.length > 0) {
-              setSelectedAssignmentId((prevId) => {
-                const stillValid = actList.find((a) => a.id === prevId);
-                const chosen = stillValid || actList[0];
-                setTopic(chosen.topic);
-                setDifficultyMode(chosen.difficultyMode);
-                setLanguageMode(chosen.languageMode);
-                setTargetSetSize(chosen.targetSetSize);
-                setLockSetSize(true);
-                return chosen.id;
-              });
-            } else {
-              setSelectedAssignmentId("");
-            }
-          }
-        }
-
-        const role = overrideRole ?? currentUser?.role;
-        if (role === "admin") {
-          const admRes = await fetch("/api/admin/overview", { headers });
-          if (admRes.ok) {
-            const admData = await admRes.json();
-            setAdminUsers(admData.users || []);
-            setAdminAssignments(admData.assignments || []);
-            setIssueRequests(admData.issueRequests || []);
-            setAdminActivityLogs(admData.activityLogs || []);
-            if (admData.portalSettings) {
-              setPortalSettings({
-                botUsername: admData.portalSettings.botUsername || "",
-                adminTelegramConfigured: Boolean(
-                  admData.portalSettings.adminTelegramChatId
-                ),
-                adminTelegramChatId:
-                  admData.portalSettings.adminTelegramChatId || "",
-              });
-            }
-          }
-        }
-      } catch {
-        // silent
-      }
-    },
-    [authToken, currentUser?.role]
-  );
-
-  const fetchProviderAndInbox = useCallback(async () => {
-    if (!authToken || !currentUser) return;
+  const fetchProviders = useCallback(async () => {
+    if (!auth.currentUser) return;
     try {
-      const requests: Promise<Response>[] = [
-        authFetch("/api/providers"),
-        authFetch("/api/telegram/inbox"),
-        authFetch("/api/admin-rules"),
-      ];
-      if (currentUser.role === "admin") {
-        requests.push(authFetch("/api/telegram/team-access"));
-      }
-      const [provRes, inboxRes, rulesRes, teamRes] = await Promise.all(requests);
-      if (provRes?.ok) {
+      const provRes = await authFetch("/api/providers");
+      if (provRes.ok) {
         const provData = (await provRes.json()) as ProviderStatus;
         setProviderStatus(provData);
-      }
-      if (inboxRes?.ok) {
-        const inboxData = (await inboxRes.json()) as {
-          items: TelegramInboxMeta[];
-        };
-        setTelegramItems(inboxData.items || []);
-        if (inboxData.items?.length && !lastTelegramChatId) {
-          setLastTelegramChatId(inboxData.items[0].chatId);
-        }
-      }
-      if (teamRes?.ok) {
-        const teamData = (await teamRes.json()) as {
-          restrictEnabled: boolean;
-          members: TeamMemberEntry[];
-          envString: string;
-        };
-        setTeamRestrictEnabled(Boolean(teamData.restrictEnabled));
-        setTeamMembers(teamData.members || []);
-        setTeamEnvString(teamData.envString || "");
-      }
-      if (rulesRes?.ok) {
-        const rulesData = (await rulesRes.json()) as {
-          adminSetRules: AdminSetRulesState;
-          accumulators: TelegramAccumulatorSummary[];
-          archives: GeneratedArchiveSummary[];
-        };
-        if (rulesData.adminSetRules) {
-          if (currentUser.role === "admin") {
-            setTargetSetSize(rulesData.adminSetRules.targetSetSize);
-            setCustomSetSizeInput(String(rulesData.adminSetRules.targetSetSize));
-            setLockSetSize(rulesData.adminSetRules.lockSetSize);
-          }
-          setNextGlobalStartId(rulesData.adminSetRules.nextGlobalStartId);
-        }
-        setTelegramAccumulators(rulesData.accumulators || []);
-        setGeneratedArchives(rulesData.archives || []);
       }
     } catch {
       // silent fetch fallback
     }
-  }, [authToken, currentUser, authFetch, lastTelegramChatId]);
+  }, [authFetch]);
 
-  const handleAuthenticated = (token: string, user: SafePortalUser) => {
-    setAuthToken(token);
-    setCurrentUser(user);
-    setNeedsAdminSetup(false);
-    setShareFeedback(null);
-    setAccumulationNotice(null);
-    if (user.role === "contributor") {
-      // Contributors start with a clean empty grid locked strictly to their assigned chapters
-      setQuestions([]);
-      setSvgs({});
-      setSelectedQid("");
-      setSelectedSvgKey("");
-      setSelectedPresetId("blank-workspace");
-      setActiveTab("grid");
-    } else {
-      setActiveTab("team-admin");
+  // Listen to Firebase Auth state & sync Firestore user profile
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        loggedInSessionUidRef.current = null;
+        setCurrentUser(null);
+        setActiveAssignments([]);
+        setCompletedAssignments([]);
+        setIssueRequests([]);
+        setAdminUsers([]);
+        setAdminAssignments([]);
+        setAdminActivityLogs([]);
+        setWorkspaceDrafts([]);
+        setGeneratedArchives([]);
+        setTelegramItems([]);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!fbUser.emailVerified) {
+        setAuthError(
+          "Please sign in with a verified Google account to access the portal."
+        );
+        await signOut(auth).catch(() => {});
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthError(null);
+      try {
+        const profile = await syncSignedInUserProfile(fbUser);
+        setCurrentUser(profile);
+        setShareFeedback(null);
+        setAccumulationNotice(null);
+
+        if (loggedInSessionUidRef.current !== profile.id) {
+          loggedInSessionUidRef.current = profile.id;
+          if (profile.role === "contributor") {
+            setQuestions([]);
+            setSvgs({});
+            setSelectedQid("");
+            setSelectedSvgKey("");
+            setSelectedPresetId("blank-workspace");
+            setActiveTab("grid");
+          } else {
+            setActiveTab("team-admin");
+          }
+          void recordActivityLogInDb({
+            user: profile,
+            action: "login",
+            summary: `${profile.displayName} signed in with Google`,
+          }).catch(() => {});
+        }
+      } catch (err: unknown) {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : "Could not load your portal profile from Firestore."
+        );
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Track whether questions are currently loaded so live nextGlobalStartId updates
+  // never shift startId out from under an in-progress question set
+  const questionsCountRef = useRef(0);
+  useEffect(() => {
+    questionsCountRef.current = questions.length;
+  }, [questions.length]);
+
+  const selectedAssignmentIdRef = useRef<string>("");
+  useEffect(() => {
+    selectedAssignmentIdRef.current = selectedAssignmentId;
+  }, [selectedAssignmentId]);
+
+  // Real-Time Firestore Subscriptions (gated on authenticated user)
+  useEffect(() => {
+    if (!authReady || !currentUser?.id) return;
+    const uid = currentUser.id;
+    const adminMode = currentUser.role === "admin";
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      subscribePortalSettings((rules) => {
+        setNextGlobalStartId(rules.nextGlobalStartId);
+        if (adminMode) {
+          setTargetSetSize(rules.targetSetSize);
+          setCustomSetSizeInput(String(rules.targetSetSize));
+          setLockSetSize(rules.lockSetSize);
+        } else {
+          setStartId((prev) =>
+            questionsCountRef.current === 0 && prev === "Q001"
+              ? rules.nextGlobalStartId
+              : prev
+          );
+        }
+      })
+    );
+
+    unsubs.push(
+      subscribeAssignments(uid, adminMode, (allList) => {
+        const actList = allList.filter((a) => a.status === "assigned");
+        const doneList = allList.filter((a) => a.status === "completed");
+        setAdminAssignments(allList);
+        setActiveAssignments(actList);
+        setCompletedAssignments(doneList);
+
+        if (!adminMode) {
+          if (actList.length > 0) {
+            const currentId = selectedAssignmentIdRef.current;
+            const stillValid = actList.find((a) => a.id === currentId);
+            if (!stillValid) {
+              // Only auto-select on first load or if the previously selected assignment was completed/deleted.
+              // NEVER overwrite the operator's active topic or difficulty on background snapshot refreshes!
+              const chosen = actList[0];
+              selectedAssignmentIdRef.current = chosen.id;
+              setSelectedAssignmentId(chosen.id);
+              setTopic(chosen.topic);
+              setDifficultyMode(chosen.difficultyMode);
+              setLanguageMode(chosen.languageMode);
+              setTargetSetSize(chosen.targetSetSize);
+              setLockSetSize(true);
+            }
+          } else {
+            selectedAssignmentIdRef.current = "";
+            setSelectedAssignmentId("");
+          }
+        }
+      })
+    );
+
+    unsubs.push(
+      subscribeArchives(uid, adminMode, (archList) => {
+        setGeneratedArchives(archList);
+      })
+    );
+
+    unsubs.push(
+      subscribeWorkspaceDrafts(uid, adminMode, (draftList) => {
+        setWorkspaceDrafts(draftList);
+      })
+    );
+
+    unsubs.push(
+      subscribeIssueRequests(uid, adminMode, (reqList) => {
+        setIssueRequests(reqList);
+      })
+    );
+
+    unsubs.push(
+      subscribeCatalogChapters((chaptersList) => {
+        setDynamicCatalogChapters(chaptersList);
+        setCatalogChapters(chaptersList);
+      })
+    );
+
+    unsubs.push(
+      subscribeOwnUserProfile(uid, (patch) => {
+        setCurrentUser((prev) =>
+          prev && prev.id === uid ? { ...prev, ...patch } : prev
+        );
+      })
+    );
+
+    if (adminMode) {
+      unsubs.push(
+        subscribeTeamUsers((usersList) => {
+          setAdminUsers(usersList);
+        })
+      );
+      unsubs.push(
+        subscribeActivityLogs((logsList) => {
+          setAdminActivityLogs(logsList);
+        })
+      );
     }
-    void fetchAuthProfileAndAdmin(token, user.role);
-  };
+
+    void fetchProviders();
+
+    return () => {
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    };
+  }, [authReady, currentUser?.id, currentUser?.role, fetchProviders]);
 
   const handleLogout = async () => {
+    if (currentUser) {
+      try {
+        await recordActivityLogInDb({
+          user: currentUser,
+          action: "logout",
+          summary: `${currentUser.displayName} signed out`,
+        });
+      } catch {
+        // non-blocking
+      }
+    }
+    loggedInSessionUidRef.current = null;
     try {
-      await authFetch("/api/auth/logout", { method: "POST" });
+      await signOut(auth);
     } catch {
       // ignore
     }
-    setAuthToken(null);
-    setCurrentUser(null);
-    setActiveAssignments([]);
-    setCompletedAssignments([]);
-    setIssueRequests([]);
-    setAdminActivityLogs([]);
-    setGeneratedArchives([]);
-    setTelegramItems([]);
   };
 
   const handleSelectContributorAssignment = (assignment: TopicAssignment) => {
+    selectedAssignmentIdRef.current = assignment.id;
     setSelectedAssignmentId(assignment.id);
     setTopic(assignment.topic);
     setDifficultyMode(assignment.difficultyMode);
@@ -568,16 +716,61 @@ export default function App() {
     setAccumulationNotice(null);
   };
 
+  const handleLoadArchiveToFix = async (
+    archiveId: string,
+    assignment: TopicAssignment
+  ) => {
+    handleSelectContributorAssignment(assignment);
+    try {
+      const payload = await loadArchivePayloadFromDb(archiveId);
+      setQuestions(payload.questions);
+      setSvgs(payload.svgs || {});
+      setSelectedQid(payload.questions[0]?.Question_ID || startId);
+      const firstSvg = Object.keys(payload.svgs || {})[0];
+      if (firstSvg) setSelectedSvgKey(firstSvg);
+      setActiveTab("grid");
+      setAccumulationNotice(
+        `Loaded your previous submission for "${assignment.topic}" (${payload.questions.length} Qs). Address Admin's feedback ("${
+          assignment.reviewComment || "Revision requested"
+        }") and click "Submit Work to Admin".`
+      );
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error
+          ? err.message
+          : "Could not load previous submission for editing."
+      );
+    }
+  };
+
+  // Auto-sync Contributor in-progress workspace work to Firestore so Admin sees live progress in AdminTeamPanel
   useEffect(() => {
-    if (!authToken || !currentUser) return;
-    void fetchProviderAndInbox();
-    void fetchAuthProfileAndAdmin();
-    const interval = setInterval(() => {
-      void fetchProviderAndInbox();
-      void fetchAuthProfileAndAdmin();
-    }, 6000);
-    return () => clearInterval(interval);
-  }, [authToken, currentUser?.id, fetchProviderAndInbox, fetchAuthProfileAndAdmin]);
+    if (!currentUser || !isContributor || !selectedAssignmentId) return;
+    if (questions.length === 0) return;
+    const timer = setTimeout(() => {
+      void saveWorkspaceDraftInDb({
+        user: currentUser,
+        assignmentId: selectedAssignmentId,
+        topic,
+        difficultyMode,
+        targetSetSize,
+        questions,
+        svgs,
+      }).catch(() => {
+        // non-fatal live draft sync
+      });
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [
+    currentUser,
+    isContributor,
+    selectedAssignmentId,
+    topic,
+    difficultyMode,
+    targetSetSize,
+    questions,
+    svgs,
+  ]);
 
   const handleUpdateAdminRules = async (updates: {
     targetSetSize?: number;
@@ -586,22 +779,44 @@ export default function App() {
     action?: "flush-accumulator" | "clear-accumulator";
     chatId?: string;
   }) => {
-    if (!isAdmin) return;
+    if (!isAdmin || !currentUser) return;
     try {
-      const res = await authFetch("/api/admin-rules", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updates),
-      });
-      const data = await res.json();
-      if (res.ok && data.adminSetRules) {
-        setTargetSetSize(data.adminSetRules.targetSetSize);
-        setCustomSetSizeInput(String(data.adminSetRules.targetSetSize));
-        setLockSetSize(data.adminSetRules.lockSetSize);
-        setNextGlobalStartId(data.adminSetRules.nextGlobalStartId);
-        setTelegramAccumulators(data.accumulators || []);
-        setGeneratedArchives(data.archives || []);
+      await updatePortalSettingsInDb(
+        {
+          targetSetSize: updates.targetSetSize,
+          lockSetSize: updates.lockSetSize,
+          nextGlobalStartId: updates.nextGlobalStartId,
+        },
+        currentUser.id
+      );
+      if (updates.targetSetSize !== undefined) {
+        setTargetSetSize(updates.targetSetSize);
+        setCustomSetSizeInput(String(updates.targetSetSize));
       }
+      if (updates.lockSetSize !== undefined) {
+        setLockSetSize(updates.lockSetSize);
+      }
+      if (updates.nextGlobalStartId !== undefined) {
+        setNextGlobalStartId(updates.nextGlobalStartId);
+      }
+      void recordActivityLogInDb({
+        user: currentUser,
+        action: "rules_updated",
+        summary: `Updated global portal rules`,
+        details: [
+          updates.targetSetSize !== undefined
+            ? `Set size: ${updates.targetSetSize}`
+            : "",
+          updates.lockSetSize !== undefined
+            ? `Lock: ${updates.lockSetSize ? "ON" : "OFF"}`
+            : "",
+          updates.nextGlobalStartId
+            ? `Next ID: ${updates.nextGlobalStartId}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      }).catch(() => {});
     } catch {
       // ignore
     }
@@ -662,48 +877,101 @@ export default function App() {
     }
   };
 
+  const selectedAssignmentObj = useMemo(
+    () => activeAssignments.find((a) => a.id === selectedAssignmentId),
+    [activeAssignments, selectedAssignmentId]
+  );
+
+  const currentCourse: string =
+    (isContributor && selectedAssignmentObj?.course) ||
+    getCourseForTopic(topic, catalogChapters);
+  const currentSubject: ApprovedSubject =
+    (isContributor && selectedAssignmentObj?.subject) ||
+    getSubjectForTopic(topic, catalogChapters);
+  const currentMathCode = getMathWorkOrderCode(
+    topic,
+    difficultyMode,
+    catalogChapters
+  );
+
+  const workspaceCatalogGroups = useMemo(() => {
+    const courses = getCatalogCourses(catalogChapters);
+    const groups: Array<{
+      label: string;
+      course: string;
+      subject: string;
+      entries: ReturnType<typeof getCatalogChaptersFor>;
+    }> = [];
+    for (const c of courses) {
+      for (const s of getCatalogSubjectsForCourse(c, catalogChapters)) {
+        const entries = getCatalogChaptersFor(c, s, catalogChapters);
+        if (entries.length > 0) {
+          groups.push({
+            label: `${c} · ${s} (${entries.length})`,
+            course: c,
+            subject: s,
+            entries,
+          });
+        }
+      }
+    }
+    return groups;
+  }, [catalogChapters]);
+
+  const workspaceSubjectsForCourse = useMemo(
+    () => getCatalogSubjectsForCourse(currentCourse, catalogChapters),
+    [currentCourse, catalogChapters]
+  );
+
   const handleTopicChange = (newTopic: ApprovedTopic) => {
+    const nextCourse = getCourseForTopic(newTopic, catalogChapters);
+    const nextSubject = getSubjectForTopic(newTopic, catalogChapters);
     setTopic(newTopic);
     setQuestions((prev) =>
       prev.map((q) => ({
         ...q,
+        Course: nextCourse,
+        Subject: nextSubject,
         Topic: newTopic,
       }))
     );
   };
 
+  const handleSwitchWorkspaceSubject = (nextSubject: ApprovedSubject) => {
+    const nextEntries = getCatalogChaptersFor(
+      currentCourse,
+      nextSubject,
+      catalogChapters
+    );
+    const nextList = nextEntries.map((e) => e.chapter);
+    if (nextList.length > 0 && !nextList.includes(topic)) {
+      handleTopicChange(nextList[0]);
+    }
+    if (isAdmin) {
+      const recommended = getRecommendedSetSize(
+        nextSubject,
+        difficultyMode,
+        20,
+        nextEntries[0]
+      );
+      setTargetSetSize(recommended);
+      setCustomSetSizeInput(String(recommended));
+    }
+  };
+
   const handleDifficultyModeChange = (newMode: DifficultyMode) => {
     setDifficultyMode(newMode);
     if (newMode === "Easy" || newMode === "Medium" || newMode === "Hard") {
+      // Strictly align loaded rows with the operator's exact fixed difficulty selection
       setQuestions((prev) =>
         prev.map((q) => ({
           ...q,
           Difficulty: newMode,
         }))
       );
-    } else if (newMode === "Mixed 20/60/20") {
-      setQuestions((prev) => {
-        const uniqueQids: string[] = [];
-        for (const q of prev) {
-          if (!uniqueQids.includes(q.Question_ID)) {
-            uniqueQids.push(q.Question_ID);
-          }
-        }
-        const total = uniqueQids.length || 1;
-        const easyCount = Math.max(1, Math.round(total * 0.2));
-        const hardCount = Math.max(1, Math.round(total * 0.2));
-        const qidToDiff = new Map<string, DifficultyLevel>();
-        uniqueQids.forEach((qid, idx) => {
-          if (idx < easyCount) qidToDiff.set(qid, "Easy");
-          else if (idx >= total - hardCount) qidToDiff.set(qid, "Hard");
-          else qidToDiff.set(qid, "Medium");
-        });
-        return prev.map((q) => ({
-          ...q,
-          Difficulty: qidToDiff.get(q.Question_ID) || "Medium",
-        }));
-      });
     }
+    // For "Mixed 20/60/20", never auto-scramble existing rows — keep each row's difficulty as-is
+    // so the operator stays in full control (and can edit individual rows in the Inspector).
   };
 
   const {
@@ -790,16 +1058,15 @@ export default function App() {
       chapter?: string;
       details?: string;
     }) => {
-      if (!authToken) return;
-      void authFetch("/api/activity/log", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+      if (!currentUser) return;
+      void recordActivityLogInDb({
+        user: currentUser,
+        ...payload,
       }).catch(() => {
         // non-blocking audit log
       });
     },
-    [authToken, authFetch]
+    [currentUser]
   );
 
   const appendFilesToQueue = useCallback(
@@ -1002,91 +1269,106 @@ export default function App() {
     svgMap: Record<string, string>,
     setTopicName: ApprovedTopic,
     setDiffMode: DifficultyMode,
-    alsoDownloadFiles = true
+    downloadMode: boolean | "xlsx" | "zip" | "both" = true
   ) => {
-    if (qList.length === 0) return;
+    if (qList.length === 0 || !currentUser) return;
     setIsSavingArchive(true);
     setExtractError(null);
     try {
-      const res = await authFetch("/api/archives/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          questions: qList,
-          svgs: svgMap,
-          topic: setTopicName,
-          difficultyMode: setDiffMode,
-          assignmentId: isContributor ? selectedAssignmentId || undefined : undefined,
-          shareWithAdmin: true,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not archive and share question set.");
-      }
+      // Ensure rows strictly match the operator's chosen topic, fixed difficulty (if Easy/Medium/Hard), and sequential IDs
+      const isFixedDiff =
+        setDiffMode === "Easy" ||
+        setDiffMode === "Medium" ||
+        setDiffMode === "Hard";
+      const normalized = resequenceDataset(
+        qList.map((q) => ({
+          ...q,
+          Course: q.Course || currentCourse,
+          Subject: q.Subject || currentSubject,
+          Topic: setTopicName,
+          Difficulty: isFixedDiff ? setDiffMode : q.Difficulty,
+        })),
+        svgMap,
+        startId || nextGlobalStartId || "Q001"
+      );
 
-      // Download the server-finalized files so Question_IDs are 100% globally unique and matching!
-      if (alsoDownloadFiles) {
-        if (data.archive?.xlsxBase64 && data.archive?.zipBase64) {
-          triggerBase64Download(
-            data.archive.xlsxBase64,
-            data.archive.xlsxFilename,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-          );
-          triggerBase64Download(
-            data.archive.zipBase64,
-            data.archive.zipFilename,
-            "application/zip"
-          );
-        } else {
-          const { startId: sId, endId: eId } = getStartAndEndIds(qList, startId);
-          const matchingZipName = buildZipFilename(
-            setTopicName,
-            setDiffMode,
-            sId,
-            eId
-          );
-          downloadExcelWorkbook(
-            qList,
-            setTopicName,
-            setDiffMode,
+      const saved = await saveArchiveAndCompleteAssignmentInDb({
+        user: currentUser,
+        questions: normalized.questions,
+        svgs: normalized.svgs,
+        topic: setTopicName,
+        difficultyMode: setDiffMode,
+        assignmentId: isContributor
+          ? selectedAssignmentId || undefined
+          : undefined,
+        shareWithAdmin: true,
+      });
+
+      const wantXlsx =
+        downloadMode === true ||
+        downloadMode === "both" ||
+        downloadMode === "xlsx";
+      const wantZip =
+        downloadMode === true ||
+        downloadMode === "both" ||
+        downloadMode === "zip";
+
+      if (wantXlsx) {
+        downloadExcelWorkbook(
+          normalized.questions,
+          setTopicName,
+          setDiffMode,
+          diagramFormat,
+          saved.archive.startId
+        );
+      }
+      if (wantZip) {
+        setIsZipping(true);
+        try {
+          await downloadImagesZip(
+            normalized.svgs,
             diagramFormat,
-            sId
+            saved.archive.zipFilename
           );
-          setIsZipping(true);
-          try {
-            await downloadImagesZip(svgMap, diagramFormat, matchingZipName);
-          } finally {
-            setIsZipping(false);
-          }
+        } finally {
+          setIsZipping(false);
         }
       }
 
-      if (data.nextStartId) {
-        setNextGlobalStartId(data.nextStartId);
-        setStartId(data.nextStartId);
+      if (saved.nextStartId) {
+        setNextGlobalStartId(saved.nextStartId);
+        setStartId(saved.nextStartId);
       }
 
-      if (data.completedAssignment) {
+      logClientActivity({
+        action: "archive_created",
+        chapter: setTopicName,
+        summary: `Saved & shared bundle ${saved.archive.xlsxFilename} (${saved.archive.uniqueQuestionCount} Qs, ${saved.archive.svgCount} SVGs)`,
+        details: `${saved.archive.startId}–${saved.archive.endId} · ${setDiffMode}`,
+      });
+
+      if (saved.completedAssignmentTopic) {
+        logClientActivity({
+          action: "chapter_completed",
+          chapter: saved.completedAssignmentTopic,
+          summary: `Submitted assigned chapter "${saved.completedAssignmentTopic}" for Admin review (${saved.archive.startId}–${saved.archive.endId})`,
+        });
         setQuestions([]);
         setSvgs({});
         setSelectedQid("");
         setStudioAccumulating(false);
         setAccumulationNotice(
-          `Chapter "${data.completedAssignment.topic}" is DONE (${data.archive.uniqueQuestionCount} Qs), automatically removed from your active chapters, downloaded (${data.archive.xlsxFilename} + ${data.archive.zipFilename}), and saved in the shared portal archive!`
+          `Submitted "${saved.completedAssignmentTopic}" (${saved.archive.uniqueQuestionCount} Qs) to Admin for review! It has been removed from your active queue and will show as Approved once Admin approves it (or return with Admin's comment if revisions are needed).`
         );
       }
 
-      await Promise.all([fetchProviderAndInbox(), fetchAuthProfileAndAdmin()]);
       return {
         ok: true,
-        completedAssignment: data.completedAssignment as
-          | { topic: string }
-          | undefined,
-        archive: data.archive as
-          | { xlsxFilename: string; zipFilename: string }
-          | undefined,
-        nextStartId: data.nextStartId as string | undefined,
+        completedAssignment: saved.completedAssignmentTopic
+          ? { topic: saved.completedAssignmentTopic }
+          : undefined,
+        archive: saved.archive,
+        nextStartId: saved.nextStartId,
       };
     } catch (err: unknown) {
       setExtractError(
@@ -1101,16 +1383,16 @@ export default function App() {
   const handleShareArchiveWithAdmin = async (archiveId: string) => {
     setShareFeedback(null);
     try {
-      const res = await authFetch(
-        `/api/archives/${encodeURIComponent(archiveId)}/share`,
-        { method: "POST" }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not share with Admin.");
+      const arch = generatedArchives.find((a) => a.id === archiveId);
+      await markArchiveSharedInDb(archiveId);
+      logClientActivity({
+        action: "archive_shared",
+        chapter: arch?.topic,
+        summary: `Shared bundle "${arch?.xlsxFilename || archiveId}" with Admin`,
+      });
       setShareFeedback(
         "Shared with Admin in Web Portal! Both .xlsx and .zip are ready to download."
       );
-      await fetchProviderAndInbox();
     } catch (err: unknown) {
       setExtractError(
         err instanceof Error ? err.message : "Could not share set with Admin."
@@ -1123,28 +1405,18 @@ export default function App() {
     mode: "xlsx" | "zip" | "both" | "load"
   ) => {
     try {
-      const res = await authFetch(
-        `/api/archives/${encodeURIComponent(archiveId)}?mode=${encodeURIComponent(
-          mode
-        )}`
-      );
-      const data = await res.json();
-      if (!res.ok || !data.archive) return;
-      const arch = data.archive as GeneratedArchiveSummary & {
-        questions: QuestionRow[];
-        svgs: Record<string, string>;
-        xlsxBase64: string;
-        zipBase64: string;
-      };
+      const arch = generatedArchives.find((a) => a.id === archiveId);
+      if (!arch) return;
+      const payload = await loadArchivePayloadFromDb(archiveId);
 
       if (mode === "load") {
         setTopic(arch.topic);
         setDifficultyMode(arch.difficultyMode);
         setStartId(arch.startId);
-        setQuestions(arch.questions);
-        setSvgs(arch.svgs || {});
-        setSelectedQid(arch.questions[0]?.Question_ID || arch.startId);
-        const firstSvg = Object.keys(arch.svgs || {})[0];
+        setQuestions(payload.questions);
+        setSvgs(payload.svgs || {});
+        setSelectedQid(payload.questions[0]?.Question_ID || arch.startId);
+        const firstSvg = Object.keys(payload.svgs || {})[0];
         if (firstSvg) setSelectedSvgKey(firstSvg);
         setSelectedPresetId("custom");
         setStudioAccumulating(false);
@@ -1154,37 +1426,88 @@ export default function App() {
       }
 
       if (mode === "xlsx" || mode === "both") {
-        triggerBase64Download(
-          arch.xlsxBase64,
-          arch.xlsxFilename,
-          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        downloadExcelWorkbook(
+          payload.questions,
+          arch.topic,
+          arch.difficultyMode,
+          diagramFormat,
+          arch.startId
         );
       }
       if (mode === "zip" || mode === "both") {
-        triggerBase64Download(
-          arch.zipBase64,
-          arch.zipFilename,
-          "application/zip"
-        );
+        setIsZipping(true);
+        try {
+          await downloadImagesZip(
+            payload.svgs || {},
+            diagramFormat,
+            arch.zipFilename
+          );
+        } finally {
+          setIsZipping(false);
+        }
       }
-    } catch {
-      // ignore
+
+      logClientActivity({
+        action: "archive_downloaded",
+        chapter: arch.topic,
+        summary: `Downloaded ${mode.toUpperCase()} for ${arch.baseName}`,
+      });
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Could not load archived bundle."
+      );
     }
   };
 
   const handleDeleteArchive = async (archiveId: string) => {
     try {
-      const res = await authFetch(`/api/archives/${encodeURIComponent(archiveId)}`, {
-        method: "DELETE",
+      const arch = generatedArchives.find((a) => a.id === archiveId);
+      await deleteArchiveInDb(archiveId);
+      logClientActivity({
+        action: "archive_deleted",
+        chapter: arch?.topic,
+        summary: `Deleted archived bundle "${arch?.baseName || archiveId}"`,
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setExtractError(data.error || "Could not delete archived set.");
-        return;
-      }
-      await Promise.all([fetchProviderAndInbox(), fetchAuthProfileAndAdmin()]);
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Could not delete archived set."
+      );
+    }
+  };
+
+  const handleInspectWorkspaceDraft = async (draftId: string) => {
+    try {
+      const loaded = await loadWorkspaceDraftPayloadFromDb(draftId);
+      if (!loaded) return;
+      const { draft, questions: draftQs, svgs: draftSvgs } = loaded;
+      setTopic(draft.topic);
+      setDifficultyMode(draft.difficultyMode);
+      setStartId(draft.startId);
+      setQuestions(draftQs || []);
+      setSvgs(draftSvgs || {});
+      setSelectedQid(draftQs?.[0]?.Question_ID || draft.startId);
+      const firstSvg = Object.keys(draftSvgs || {})[0];
+      if (firstSvg) setSelectedSvgKey(firstSvg);
+      setSelectedPresetId("custom");
+      setStudioAccumulating(false);
+      setAccumulationNotice(
+        `Inspecting in-progress workspace draft by ${draft.displayName} (@${draft.username}) for "${draft.topic}" (${draft.uniqueQuestionCount}/${draft.targetSetSize} Qs).`
+      );
+      setActiveTab("grid");
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Could not inspect workspace draft."
+      );
+    }
+  };
+
+  const handleDeleteWorkspaceDraft = async (draftId: string) => {
+    try {
+      await deleteWorkspaceDraftInDb(draftId);
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Could not delete workspace draft."
+      );
     }
   };
 
@@ -1198,8 +1521,13 @@ export default function App() {
   }) => {
     const targetFiles = override?.files ?? uploadedFiles;
     const targetText = override?.rawText ?? rawPasteInput;
-    const targetTopic = override?.topic ?? topic;
-    const targetDiff = override?.difficultyMode ?? difficultyMode;
+    const targetTopic: ApprovedTopic =
+      override?.topic ??
+      (isContributor && selectedAssignmentObj
+        ? selectedAssignmentObj.topic
+        : topic);
+    const targetDiff: DifficultyMode =
+      override?.difficultyMode ?? difficultyMode;
 
     // Determine whether we are appending to an active partial set (when fixed question count lock is active)
     const isAppendingToPartial =
@@ -1213,9 +1541,16 @@ export default function App() {
       ? getNextSequentialId(actualEndId)
       : override?.startId ?? startId;
 
-    if (isContributor && activeAssignments.length === 0) {
+    if (isContributor && (activeAssignments.length === 0 || !selectedAssignmentObj)) {
       setExtractError(
-        "No active chapters in your queue. Use \"Create / Assign Chapter\" above to start a chapter first."
+        "No active chapter selected in your queue. Select or add a chapter in your panel above first."
+      );
+      return;
+    }
+
+    if (!targetTopic || targetTopic.trim().length < 2) {
+      setExtractError(
+        "Please select a chapter/topic before running question extraction."
       );
       return;
     }
@@ -1230,17 +1565,30 @@ export default function App() {
     setExtractError(null);
 
     try {
+      const expectedQuestionCount = isAppendingToPartial
+        ? Math.max(1, targetSetSize - uniqueCount)
+        : targetSetSize;
+      const resolvedCourseForExtract =
+        (isContributor && selectedAssignmentObj?.course) ||
+        getCourseForTopic(targetTopic, catalogChapters);
+      const resolvedSubjectForExtract =
+        (isContributor && selectedAssignmentObj?.subject) ||
+        getSubjectForTopic(targetTopic, catalogChapters);
+
       const res = await authFetch("/api/extract-questions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           files: targetFiles.length > 0 ? targetFiles : undefined,
           rawText: targetText || undefined,
+          course: resolvedCourseForExtract,
+          subject: resolvedSubjectForExtract,
           topic: targetTopic,
           autoDetectTopic: false,
           difficultyMode: targetDiff,
           languageMode,
           startId: isAppendingToPartial ? effectiveStartId : nextGlobalStartId,
+          expectedCount: expectedQuestionCount,
           provider: aiProvider,
         }),
       });
@@ -1249,8 +1597,12 @@ export default function App() {
         throw new Error(data.error || "Extraction failed");
       }
 
-      // Strictly lock to the chosen chapter — never drift to another chapter
+      // STRICT LOCK: Always preserve the operator's exact chapter & difficulty — NEVER drift!
       const resolvedTopic: ApprovedTopic = targetTopic;
+      const isFixedTargetDiff =
+        targetDiff === "Easy" ||
+        targetDiff === "Medium" ||
+        targetDiff === "Hard";
       setTopic(resolvedTopic);
 
       if (data.usedProvider) {
@@ -1262,12 +1614,13 @@ export default function App() {
       const extractedRows: QuestionRow[] = (data.questions || []).map(
         (item: Partial<QuestionRow>, index: number) => {
           const fallbackId = `Q${String(index + 1).padStart(3, "0")}`;
-          const diff =
-            item.Difficulty === "Easy" ||
-            item.Difficulty === "Medium" ||
-            item.Difficulty === "Hard"
-              ? item.Difficulty
-              : "Medium";
+          const diff: DifficultyLevel = isFixedTargetDiff
+            ? targetDiff
+            : item.Difficulty === "Easy" ||
+              item.Difficulty === "Medium" ||
+              item.Difficulty === "Hard"
+            ? item.Difficulty
+            : "Medium";
           const ans =
             item.Correct_Ans === "A" ||
             item.Correct_Ans === "B" ||
@@ -1279,8 +1632,8 @@ export default function App() {
 
           return {
             Question_ID: item.Question_ID || fallbackId,
-            Course: "JEE Main",
-            Subject: "Physics",
+            Course: resolvedCourseForExtract,
+            Subject: resolvedSubjectForExtract,
             Sub_Subject: "",
             Topic: resolvedTopic,
             Difficulty: diff,
@@ -1345,6 +1698,25 @@ export default function App() {
         setUploadedFiles([]);
         setRawPasteInput("");
 
+        const addedUnique = getStartAndEndIds(
+          reseqNew.questions,
+          effectiveStartId
+        ).uniqueCount;
+        logClientActivity({
+          action: "questions_extracted",
+          chapter: resolvedTopic,
+          summary: `Extracted ${addedUnique} question(s) & ${Object.keys(reseqNew.svgs).length} SVG(s) via ${(
+            data.usedProvider || aiProvider
+          ).toUpperCase()}`,
+          details:
+            targetFiles.length > 0
+              ? `Files: ${targetFiles
+                  .map((f) => f.name)
+                  .slice(0, 3)
+                  .join(", ")}`
+              : "Pasted text",
+        });
+
         // STRICT Fixed Assigned Question Count Rule: NEVER generate files if below targetSetSize!
         if (enforceFixedCount && combCount < targetSetSize) {
           const remaining = targetSetSize - combCount;
@@ -1374,7 +1746,13 @@ export default function App() {
           const lockedSetIds = new Set(uniqueIds.slice(0, targetSetSize));
           const lockedQuestions = combinedQuestions
             .filter((q) => lockedSetIds.has(q.Question_ID))
-            .map((q) => ({ ...q, Topic: resolvedTopic }));
+            .map((q) => ({
+              ...q,
+              Course: resolvedCourseForExtract,
+              Subject: resolvedSubjectForExtract,
+              Topic: resolvedTopic,
+              Difficulty: isFixedTargetDiff ? targetDiff : q.Difficulty,
+            }));
           const lockedSvgs: Record<string, string> = {};
           for (const [k, xml] of Object.entries(combinedSvgs)) {
             if (
@@ -1412,6 +1790,10 @@ export default function App() {
           setStudioAccumulating(false);
           setAccumulationNotice(null);
         }
+      } else {
+        setExtractError(
+          "No questions could be read from the uploaded file. Please ensure the PDF or image is clear, readable, and not password-protected."
+        );
       }
     } catch (err: unknown) {
       setExtractError(
@@ -1438,7 +1820,7 @@ export default function App() {
           ? `Imported ${data.importedCount} new upload(s) from Telegram.`
           : "Inbox is up to date. Send a photo or PDF to your Telegram bot and click Sync."
       );
-      await fetchProviderAndInbox();
+      await fetchProviders();
     } catch (err: unknown) {
       setTelegramError(
         err instanceof Error ? err.message : "Could not sync Telegram messages"
@@ -1464,7 +1846,7 @@ export default function App() {
       setTelegramNotice(
         `Live webhook active at ${data.webhookUrl}. Files sent to your bot will arrive automatically.`
       );
-      await fetchProviderAndInbox();
+      await fetchProviders();
     } catch (err: unknown) {
       setTelegramError(
         err instanceof Error ? err.message : "Could not register webhook"
@@ -1568,7 +1950,7 @@ export default function App() {
       await authFetch(`/api/telegram/inbox/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
-      await fetchProviderAndInbox();
+      await fetchProviders();
     } catch {
       // ignore
     }
@@ -1604,7 +1986,7 @@ export default function App() {
           zipFilename: matchingZipName,
           xlsxBase64,
           zipBase64,
-          summaryText: `JEE Main Physics (${topic} · ${difficultyMode} · ${actualStartId}-${actualEndId}): ${uniqueCount} verified MCQs + ${Object.keys(svgs).length} diagrams.`,
+          summaryText: `JEE Main ${currentSubject} (${topic} · ${difficultyMode} · ${actualStartId}-${actualEndId}): ${uniqueCount} verified MCQs + ${Object.keys(svgs).length} diagrams.`,
         }),
       });
       const data = await res.json();
@@ -1707,7 +2089,7 @@ export default function App() {
         body: JSON.stringify({
           filename: cleanName,
           prompt: svgPromptInput,
-          questionContext: `Topic: ${topic}`,
+          questionContext: `Subject: ${currentSubject} · Topic: ${topic}`,
           provider: aiProvider,
         }),
       });
@@ -1722,6 +2104,11 @@ export default function App() {
         }));
         setSelectedSvgKey(cleanName);
         setSvgPromptInput("");
+        logClientActivity({
+          action: "svg_generated",
+          chapter: topic,
+          summary: `Generated standalone SVG "${cleanName}"`,
+        });
       }
     } catch (err: unknown) {
       setSvgGenError(
@@ -1758,13 +2145,13 @@ export default function App() {
 
     const tempRow: QuestionRow = {
       Question_ID: `TEMP_${Date.now()}`,
-      Course: "JEE Main",
-      Subject: "Physics",
+      Course: currentCourse,
+      Subject: currentSubject,
       Sub_Subject: "",
       Topic: topic,
       Difficulty: defaultDiff,
       Language: "en",
-      Question: "Enter JEE Main Physics question stem...",
+      Question: `Enter ${currentCourse} ${currentSubject} question stem...`,
       Option_A: "Option A",
       Option_B: "Option B",
       Option_C: "Option C",
@@ -1902,19 +2289,13 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#f8f9fa] flex items-center justify-center text-xs text-slate-500">
-        Loading JEE Main Physics Portal...
+        Loading JEE Main Ingestion Portal...
       </div>
     );
   }
 
-  if (!currentUser || !authToken) {
-    return (
-      <AuthGate
-        needsAdminSetup={needsAdminSetup}
-        envAdminPasscodeConfigured={envAdminPasscodeConfigured}
-        onAuthenticated={handleAuthenticated}
-      />
-    );
+  if (!currentUser) {
+    return <AuthGate authError={authError} />;
   }
 
   const pendingIssueCount = issueRequests.filter(
@@ -1923,6 +2304,49 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Non-Destructive Live Update Banner when Shared Portal is Republished */}
+      {updateAvailable && !updateBannerSnoozed && (
+        <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3 z-40">
+          <div className="flex flex-wrap items-center gap-2">
+            <RefreshCw className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+            <span>
+              <strong>New portal version available</strong>
+              {latestBuildId ? (
+                <span className="font-mono ml-1 text-amber-800">
+                  ({latestBuildId})
+                </span>
+              ) : null}
+              {" — "}Refresh to load the latest chapters, validation rules, and
+              submission controls.
+            </span>
+            {questions.length > 0 && (
+              <span className="font-semibold text-amber-900">
+                Note: You have {questions.length} unsubmitted question
+                {questions.length === 1 ? "" : "s"} in your grid—submit first or
+                refresh when ready.
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleReloadLatestBuild}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Refresh Now</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateBannerSnoozed(true)}
+              className="px-2 py-1 text-xs font-medium text-amber-800 hover:text-amber-950 cursor-pointer"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar with Role-Based Navigation & User Session */}
       <header className="flex items-center justify-between gap-6 px-6 py-3.5 bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="flex items-center gap-3 shrink-0">
@@ -1934,7 +2358,7 @@ export default function App() {
             }}
             className="text-base font-bold tracking-tight text-slate-900 font-display whitespace-nowrap shrink-0"
           >
-            JEE Physics Ingestion Portal
+            JEE Main Ingestion Portal
           </a>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-slate-100 text-slate-700">
             <Shield className="w-3 h-3" />
@@ -1948,7 +2372,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setActiveTab("team-admin");
-                void fetchAuthProfileAndAdmin();
+                void fetchProviders();
               }}
               className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === "team-admin"
@@ -1958,6 +2382,9 @@ export default function App() {
             >
               Team &amp; Chapters
               {pendingIssueCount > 0 ? ` (${pendingIssueCount}!)` : ""}
+              {generatedArchives.length > 0
+                ? ` · ${generatedArchives.length} Files`
+                : ""}
             </button>
           )}
           <button
@@ -2054,21 +2481,29 @@ export default function App() {
 
       {/* Main Workspace Container */}
       <div className="max-w-[1440px] w-full mx-auto px-6 py-6 flex-1 flex flex-col gap-6">
-        {/* ADMIN TEAM, CHAPTER ASSIGNMENT, ISSUE REQUESTS & LIVE ACTIVITY LOG TAB */}
+        {/* ADMIN TEAM, CHAPTER ASSIGNMENT, SHARED WORK, ISSUE REQUESTS & LIVE ACTIVITY LOG TAB */}
         {isAdmin && activeTab === "team-admin" && (
           <AdminTeamPanel
+            currentUser={currentUser}
             users={adminUsers}
             assignments={adminAssignments}
             issueRequests={issueRequests}
             activityLogs={adminActivityLogs}
+            archives={generatedArchives}
+            workspaceDrafts={workspaceDrafts}
+            catalogChapters={catalogChapters}
             defaultTargetSetSize={targetSetSize}
-            authFetch={authFetch}
-            onRefreshAdminData={async () => {
-              await Promise.all([
-                fetchAuthProfileAndAdmin(),
-                fetchProviderAndInbox(),
-              ]);
-            }}
+            currentBuildId={CURRENT_BUILD_ID}
+            latestBuildId={latestBuildId}
+            updateAvailable={updateAvailable}
+            checkingUpdate={checkingUpdate}
+            versionCheckNote={versionCheckNote}
+            onCheckForUpdate={() => checkForPortalUpdate(true)}
+            onReloadApp={handleReloadLatestBuild}
+            onDownloadArchive={handleDownloadArchivedFile}
+            onDeleteArchive={handleDeleteArchive}
+            onInspectDraft={handleInspectWorkspaceDraft}
+            onDeleteDraft={handleDeleteWorkspaceDraft}
           />
         )}
 
@@ -2079,9 +2514,11 @@ export default function App() {
             activeAssignments={activeAssignments}
             completedAssignments={completedAssignments}
             issueRequests={issueRequests}
+            catalogChapters={catalogChapters}
             selectedAssignmentId={selectedAssignmentId}
             defaultTargetSetSize={targetSetSize}
             onSelectAssignment={handleSelectContributorAssignment}
+            onLoadArchiveToFix={handleLoadArchiveToFix}
             onAssignmentDeleted={(deletedId) => {
               if (deletedId === selectedAssignmentId) {
                 setQuestions([]);
@@ -2090,13 +2527,6 @@ export default function App() {
                 setStudioAccumulating(false);
                 setAccumulationNotice(null);
               }
-            }}
-            authFetch={authFetch}
-            onRefreshMe={async () => {
-              await Promise.all([
-                fetchAuthProfileAndAdmin(),
-                fetchProviderAndInbox(),
-              ]);
             }}
           />
         )}
@@ -2108,10 +2538,12 @@ export default function App() {
             <div>
               <h1 className="text-xl font-bold text-slate-900 font-display tracking-tight">
                 {isContributor
-                  ? `Assigned Chapter Workspace · ${
-                      activeAssignments.length > 0 ? topic : "Awaiting Assignment"
+                  ? `Assigned ${currentCourse} · ${currentSubject} Workspace · ${
+                      activeAssignments.length > 0
+                        ? `${currentMathCode ? `[${currentMathCode}] ` : ""}${topic}`
+                        : "Awaiting Assignment"
                     }`
-                  : "Universal JEE Main Physics PDF/Image → 21-Column Excel & Matching Diagram ZIP Pipeline"}
+                  : `Universal ${currentCourse} ${currentSubject} PDF/Image → 21-Column Excel & Matching Diagram ZIP Pipeline`}
               </h1>
               {/* Zero-Pill Static Metadata with typographic separators */}
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1 tabular-nums">
@@ -2146,10 +2578,87 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {isContributor && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isBlockedByFixedCount) return;
+                    void handleSaveToArchiveAndAdvance(
+                      questions,
+                      svgs,
+                      topic,
+                      difficultyMode,
+                      false
+                    );
+                  }}
+                  disabled={
+                    isZipping ||
+                    isSavingArchive ||
+                    questions.length === 0 ||
+                    isBlockedByFixedCount
+                  }
+                  title={
+                    isBlockedByFixedCount
+                      ? `Upload ${remainingQuestionsNeeded} more question(s) to reach the fixed ${targetSetSize}-question target before submitting`
+                      : "Submit this completed chapter directly to Admin for review & approval"
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {isSavingArchive
+                      ? "Submitting..."
+                      : isBlockedByFixedCount
+                      ? `Submit Locked (${uniqueCount}/${targetSetSize} Qs)`
+                      : "Submit Work to Admin"}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleDownloadBoth}
+                disabled={
+                  isZipping ||
+                  isSavingArchive ||
+                  questions.length === 0 ||
+                  isBlockedByFixedCount
+                }
+                title={
+                  isBlockedByFixedCount
+                    ? `Upload ${remainingQuestionsNeeded} more question(s) to reach the fixed ${targetSetSize}-question target before sharing with Admin`
+                    : "Save to Portal Archive, download matching .xlsx + .zip, and share directly to the Admin Panel"
+                }
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isContributor
+                    ? "bg-slate-900 hover:bg-slate-800"
+                    : "bg-emerald-700 hover:bg-emerald-800"
+                }`}
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>
+                  {isZipping || isSavingArchive
+                    ? "Saving & Sharing..."
+                    : isBlockedByFixedCount
+                    ? `Locked (${uniqueCount}/${targetSetSize} Qs)`
+                    : isContributor
+                    ? "Submit & Download (.xlsx + .zip)"
+                    : "Save, Download & Share to Admin (.xlsx + .zip)"}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
                   if (isBlockedByFixedCount) return;
+                  if (isContributor) {
+                    void handleSaveToArchiveAndAdvance(
+                      questions,
+                      svgs,
+                      topic,
+                      difficultyMode,
+                      "xlsx"
+                    );
+                    return;
+                  }
                   downloadExcelWorkbook(
                     questions,
                     topic,
@@ -2158,10 +2667,16 @@ export default function App() {
                     startId
                   );
                 }}
-                disabled={questions.length === 0 || isBlockedByFixedCount}
+                disabled={
+                  questions.length === 0 ||
+                  isBlockedByFixedCount ||
+                  isSavingArchive
+                }
                 title={
                   isBlockedByFixedCount
                     ? `Locked until all ${targetSetSize} assigned questions are uploaded (${remainingQuestionsNeeded} more needed)`
+                    : isContributor
+                    ? `Save, share to Admin, and download ${dynamicXlsxFilename}`
                     : `Download ${dynamicXlsxFilename}`
                 }
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -2177,16 +2692,32 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   if (isBlockedByFixedCount) return;
+                  if (isContributor) {
+                    void handleSaveToArchiveAndAdvance(
+                      questions,
+                      svgs,
+                      topic,
+                      difficultyMode,
+                      "zip"
+                    );
+                    return;
+                  }
                   void downloadImagesZip(
                     svgs,
                     diagramFormat,
                     dynamicZipFilename
                   );
                 }}
-                disabled={questions.length === 0 || isBlockedByFixedCount}
+                disabled={
+                  questions.length === 0 ||
+                  isBlockedByFixedCount ||
+                  isSavingArchive
+                }
                 title={
                   isBlockedByFixedCount
                     ? `Locked until all ${targetSetSize} assigned questions are uploaded (${remainingQuestionsNeeded} more needed)`
+                    : isContributor
+                    ? `Save, share to Admin, and download ${dynamicZipFilename}`
                     : `Download ${dynamicZipFilename}`
                 }
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -2222,9 +2753,34 @@ export default function App() {
           {/* 5-Column Target Set Configuration Bar (Locked to Assigned Topics for Contributors) */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-slate-600">
-                1. {isContributor ? "Assigned Chapter (Locked)" : "Target Topic (20 JEE Main Topics)"}
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600 truncate">
+                  1.{" "}
+                  {isContributor
+                    ? `Assigned ${currentSubject} Chapter`
+                    : `${currentCourse} › ${currentSubject}`}
+                </label>
+                {!isContributor && workspaceSubjectsForCourse.length > 1 && (
+                  <div className="inline-flex rounded border border-slate-200 bg-slate-50 p-0.5 text-[10px] shrink-0">
+                    {workspaceSubjectsForCourse.slice(0, 3).map((subj) => (
+                      <button
+                        key={subj}
+                        type="button"
+                        onClick={() => handleSwitchWorkspaceSubject(subj)}
+                        className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${
+                          currentSubject === subj
+                            ? subj === "Mathematics"
+                              ? "bg-indigo-700 text-white"
+                              : "bg-slate-900 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        {subj.length > 7 ? subj.slice(0, 4) : subj}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               {isContributor ? (
                 <select
                   value={selectedAssignmentId}
@@ -2240,11 +2796,19 @@ export default function App() {
                   {activeAssignments.length === 0 ? (
                     <option value="">No active chapters assigned</option>
                   ) : (
-                    activeAssignments.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.topic} ({a.difficultyMode} · {a.targetSetSize} Qs)
-                      </option>
-                    ))
+                    activeAssignments.map((a) => {
+                      const code = getMathWorkOrderCode(
+                        a.topic,
+                        a.difficultyMode,
+                        catalogChapters
+                      );
+                      return (
+                        <option key={a.id} value={a.id}>
+                          {code ? `[${code}] ` : ""}
+                          {a.topic} ({a.difficultyMode} · {a.targetSetSize} Qs)
+                        </option>
+                      );
+                    })
                   )}
                 </select>
               ) : (
@@ -2255,10 +2819,22 @@ export default function App() {
                   }
                   className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-900"
                 >
-                  {APPROVED_TOPICS.map((t, idx) => (
-                    <option key={t} value={t}>
-                      {idx + 1}. {t}
-                    </option>
+                  {workspaceCatalogGroups.map((g) => (
+                    <optgroup key={g.label} label={g.label}>
+                      {g.entries.map((entry, idx) => {
+                        const code = getMathWorkOrderCode(
+                          entry.chapter,
+                          difficultyMode,
+                          catalogChapters
+                        );
+                        return (
+                          <option key={entry.id} value={entry.chapter}>
+                            {code ? `[${code}] ` : `${idx + 1}. `}
+                            {entry.chapter}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
                   ))}
                 </select>
               )}
@@ -2266,7 +2842,7 @@ export default function App() {
 
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-medium text-slate-600">
-                2. Target Difficulty Mode
+                2. Target Difficulty Mode (Strict)
               </label>
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                 {(
@@ -2280,11 +2856,9 @@ export default function App() {
                   <button
                     key={mode}
                     type="button"
-                    disabled={isContributor}
                     onClick={() => handleDifficultyModeChange(mode)}
-                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      isContributor ? "cursor-not-allowed" : "cursor-pointer"
-                    } ${
+                    title={`Strictly tag generated questions as ${mode}`}
+                    className={`flex-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       difficultyMode === mode
                         ? "bg-white text-slate-900 shadow-xs"
                         : "text-slate-600 hover:text-slate-900"
@@ -2587,7 +3161,8 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900 font-display">
-                    Upload Any Physics PDF / Image(s) → Auto-Solve, Sequence (
+                    Upload Any {currentSubject} PDF / Image(s) → Auto-Solve,
+                    Sequence (
                     {studioAccumulating
                       ? `Continuing at ${getNextSequentialId(actualEndId)}`
                       : `${startId}+`}
@@ -2595,9 +3170,11 @@ export default function App() {
                   </h2>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5">
                     <span>
+                      Strict Target: <strong>{currentCourse} › {currentSubject} › {topic}</strong> · Difficulty:{" "}
+                      <strong>{difficultyMode}</strong> (locked — chapter &amp; difficulty will never auto-change)
                       {enforceFixedCount
-                        ? `Strict Chapter: "${topic}" · Fixed ${targetSetSize}-Question Rule Active (partial PDFs like 10 Qs will hold and ask for more questions before generating Excel + ZIP)`
-                        : "Provider fallback: Gemini → OpenAI GPT-4o"}
+                        ? ` · Fixed ${targetSetSize}-Q Rule`
+                        : ""}
                     </span>
                     {lastUsedProvider && (
                       <>
@@ -2694,7 +3271,7 @@ export default function App() {
                     />
                     <span>
                       {isExtracting
-                        ? "Solving & Sequencing..."
+                        ? "Scanning All Pages & Diagrams..."
                         : studioAccumulating && uniqueCount < targetSetSize
                         ? `Append Next Questions (${getNextSequentialId(
                             actualEndId
@@ -2884,7 +3461,7 @@ export default function App() {
                 placeholder={
                   isContributor && activeAssignments.length === 0
                     ? "All assigned chapters completed & removed. Create/assign a chapter above or request a chapter fix."
-                    : "Or paste raw Physics MCQ text / OCR (or Ctrl+V a question screenshot directly) to auto-convert into 21-column rows + standalone SVGs..."
+                    : `Or paste raw ${currentSubject} MCQ text / OCR (or Ctrl+V a question screenshot directly) to auto-convert into 21-column rows + standalone SVGs...`
                 }
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:border-slate-900 disabled:opacity-50"
               />
@@ -4328,6 +4905,20 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* Subtle Build Version Footer for Screenshot Diagnostics */}
+      <footer className="max-w-[1440px] w-full mx-auto px-6 pb-5 pt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+        <span>JEE Main Ingestion Portal · Build {CURRENT_BUILD_ID}</span>
+        {updateAvailable && (
+          <button
+            type="button"
+            onClick={handleReloadLatestBuild}
+            className="text-amber-700 hover:underline font-semibold cursor-pointer"
+          >
+            Update ready ({latestBuildId}) — Refresh Now
+          </button>
+        )}
+      </footer>
     </div>
   );
 }
