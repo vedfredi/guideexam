@@ -391,6 +391,7 @@ export interface QuestionRow {
   Also_Link_Courses: string;
   sourceRef?: string;
   formulaNote?: string;
+  auditWarning?: string;
 }
 
 export interface PresetBatch {
@@ -1924,7 +1925,13 @@ The generated \`.xlsx\` file MUST have:
 - **NEVER put raw \`<svg>\` or HTML markup inside \`Question\`, \`Option_A\`–\`Option_D\`, or \`Explanation\`!** The backend MySQL database uses short \`VARCHAR\` columns (\`opt_a\`, \`opt_b\`, etc.) and will throw \`Data truncation: Data too long\` if long markup is placed there.
 - Keep \`Option_A\`–\`Option_D\` concise (well under 200 characters). If options themselves are diagrams/graphs, set option text to short labels like \`Graph (A)\`, \`Graph (B)\`, \`Graph (C)\`, \`Graph (D)\` and place exact filenames matching that row's \`Question_ID\` in \`OptA_Image_File\`–\`OptD_Image_File\` (e.g., \`<Question_ID>_A${ext}\`, \`<Question_ID>_B${ext}\`, \`<Question_ID>_C${ext}\`, \`<Question_ID>_D${ext}\`).
 - Place question diagram filenames in \`Image_File\` (e.g., \`<Question_ID>${ext}\`) and explanation diagram filenames in \`Explanation_Image_File\` (e.g., \`<Question_ID>_exp${ext}\`).
-- Use clean Unicode math notation (\`∫\`, \`∑\`, \`∞\`, \`∈\`, \`∪\`, \`∩\`, \`≤\`, \`≥\`, \`≠\`, \`π\`, \`Δ\`, \`θ\`, \`±\`, \`×\`, \`−\`, \`°\`, \`√\`, superscripts \`²\`, \`³\`, \`⁻¹\`, subscripts \`₁\`, \`₂\`) — no raw broken LaTeX unless explicitly requested.
+- **Mandatory LaTeX Format for ALL Equations & Math Symbols:** Wrap EVERY mathematical expression, power, subscript, fraction, binomial coefficient, radical, summation, integral, Greek letter, set symbol, and inequality in inline \`$...$\` LaTeX inside \`Question\`, \`Option_A\`–\`Option_D\`, and \`Explanation\` (e.g., \`$x^7$\`, \`$\\left(2x - \\frac{1}{x}\\right)^n$\`, \`\${}^{18}C_{r-2} + 2\\cdot{}^{18}C_{r-1} + {}^{18}C_r \\ge {}^{20}C_{13}\$\`, \`$\\binom{99}{97}$\`, \`$2\\sqrt{2} - 5$\`, \`$T_{r+1}$\`). **NEVER** use Unicode superscripts/subscripts (\`²\`, \`³\`, \`¹⁸\`, \`₁\`, \`₂\`) or raw un-delimited math outside \`$...$\`.
+- **Special Question Cell Formats (MANDATORY whenever such questions appear — preserve \`\\n\` line breaks inside the Question cell):**
+  - **Assertion (A) / Reason (R):** Put \`Assertion (A):\` and \`Reason (R):\` each on its own separate line (NEVER on the same line):
+    \`Given below are two statements: one is labelled as Assertion (A) and the other is labelled as Reason (R).\\nAssertion (A): ...\\nReason (R): ...\\nIn the light of the above statements, choose the correct answer from the options given below:\`
+  - **Statement I / Statement II:** Put \`Statement I:\` and \`Statement II:\` each on its own separate line inside the Question cell.
+  - **Match the following (List-I / List-II):** Put both lists in ONE Markdown table inside the Question cell with header \`| List-I | List-II |\`, mandatory separator \`|---|---|\`, and one row per pair using \`(A)\`–\`(D)\` on the left and \`(I)\`–\`(IV)\` on the right (matching \`A-IV, B-II, C-I, D-III\` in options). Never omit \`|---|---|\` and never write separate Column I / Column II blocks.
+  - **Bold emphasis words:** Wrap emphasized negation/qualifier words in double asterisks inside the Question cell: \`**NOT**\`, \`**EXCEPT**\`, \`**INCORRECT**\`.
 - Every single filename referenced in columns \`O\`–\`T\` MUST exist inside the matching \`.zip\` file at the root level with an exact case-sensitive match.
 
 ---

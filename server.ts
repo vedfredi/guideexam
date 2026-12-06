@@ -732,12 +732,20 @@ async function generateContentWithRetry(
   options?: { preferredThinking?: ThinkingLevel }
 ): Promise<GenerateContentResponse> {
   const primaryThinking = options?.preferredThinking ?? ThinkingLevel.LOW;
-  const attempts: Array<{ model: string; thinking?: ThinkingLevel }> = [
-    { model: "gemini-4-hydrogen", thinking: primaryThinking },
-    { model: "gemini-4-hydrogen", thinking: ThinkingLevel.LOW },
-    { model: "gemini-3.1-flash-lite" },
-    { model: "gemini-4-hydrogen" },
-  ];
+  const attempts: Array<{ model: string; thinking?: ThinkingLevel }> =
+    primaryThinking === ThinkingLevel.HIGH
+      ? [
+          { model: "gemini-4-hydrogen", thinking: ThinkingLevel.HIGH },
+          { model: "gemini-4-hydrogen", thinking: ThinkingLevel.MEDIUM },
+          { model: "gemini-4-hydrogen", thinking: ThinkingLevel.LOW },
+          { model: "gemini-3.1-flash-lite" },
+        ]
+      : [
+          { model: "gemini-4-hydrogen", thinking: primaryThinking },
+          { model: "gemini-4-hydrogen", thinking: ThinkingLevel.LOW },
+          { model: "gemini-3.1-flash-lite" },
+          { model: "gemini-4-hydrogen" },
+        ];
 
   let lastError: unknown = null;
 
@@ -783,7 +791,7 @@ async function callOpenAiExtract(args: {
 
   const shapeHint =
     args.jsonShapeHint ||
-    'Return strictly a JSON object matching {"detectedTopic": "...", "questions": [...], "diagramSpecs": [{"filename": "...", "description": "..."}]}. Each question object MUST contain Question_ID, Difficulty, Language, Question, Option_A, Option_B, Option_C, Option_D, Correct_Ans, Explanation, Image_File, OptA_Image_File, OptB_Image_File, OptC_Image_File, OptD_Image_File, Explanation_Image_File, sourceRef, formulaNote.';
+    'Return strictly a JSON object matching {"detectedTopic": "...", "questions": [...], "diagramSpecs": [{"filename": "...", "description": "..."}]}. Each question object MUST list Explanation BEFORE Correct_Ans so you compute the solution first, containing: Question_ID, Difficulty, Language, Question, Option_A, Option_B, Option_C, Option_D, Explanation, Correct_Ans, Image_File, OptA_Image_File, OptB_Image_File, OptC_Image_File, OptD_Image_File, Explanation_Image_File, sourceRef, formulaNote.';
 
   const userContent: Array<Record<string, unknown>> = [
     {
@@ -1065,6 +1073,492 @@ Requirements for EVERY SVG:
   return allSvgs;
 }
 
+const UNICODE_SUP_MAP: Record<string, string> = {
+  "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+  "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+  "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")",
+  "ⁿ": "n", "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ᵐ": "m",
+  "ʳ": "r", "ᵗ": "t", "ˣ": "x", "ʸ": "y",
+};
+
+const UNICODE_SUB_MAP: Record<string, string> = {
+  "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+  "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+  "₊": "+", "₋": "-", "₌": "=", "₍": "(", "₎": ")",
+  "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₓ": "x", "ᵢ": "i",
+  "ᵣ": "r", "ⱼ": "j", "ₖ": "k", "ₙ": "n", "ₘ": "m",
+};
+
+const SUP_CLASS = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱʲᵏᵐʳᵗˣʸ";
+const SUB_CLASS = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓᵢᵣⱼₖₙₘ";
+
+function decodeUnicodeMap(str: string, map: Record<string, string>): string {
+  return Array.from(str)
+    .map((ch) => map[ch] ?? ch)
+    .join("");
+}
+
+function cleanInsideLatexMath(mathBody: string): string {
+  let s = mathBody;
+  // Fix accidental double-escaped LaTeX commands from JSON output (keep matrix \\ row breaks intact)
+  s = s.replace(
+    /\\\\(frac|dfrac|tfrac|sqrt|sum|prod|int|iint|oint|binom|left|right|cdot|times|div|pm|mp|ge|geq|le|leq|neq|ne|approx|equiv|propto|in|notin|subset|subseteq|cup|cap|mathbb|mathrm|mathcal|text|textbf|alpha|beta|gamma|Gamma|delta|Delta|epsilon|varepsilon|zeta|eta|theta|Theta|iota|kappa|lambda|Lambda|mu|nu|xi|pi|Pi|rho|sigma|Sigma|tau|phi|Phi|varphi|chi|psi|Psi|omega|Omega|infty|dots|cdots|ldots|lim|to|rightarrow|Rightarrow|leftarrow|Leftarrow|leftrightarrow|Leftrightarrow|vec|hat|bar|overline|underline|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|log|ln|exp|deg|angle|triangle|perp|parallel)\b/g,
+    "\\$1"
+  );
+  // Convert Unicode superscripts inside math to ^{...}
+  s = s.replace(
+    new RegExp(`([${SUP_CLASS}]+)`, "g"),
+    (_, run: string) => {
+      const dec = decodeUnicodeMap(run, UNICODE_SUP_MAP);
+      return dec.length === 1 ? `^${dec}` : `^{${dec}}`;
+    }
+  );
+  // Convert Unicode subscripts inside math to _{...}
+  s = s.replace(
+    new RegExp(`([${SUB_CLASS}]+)`, "g"),
+    (_, run: string) => {
+      const dec = decodeUnicodeMap(run, UNICODE_SUB_MAP);
+      return dec.length === 1 ? `_${dec}` : `_{${dec}}`;
+    }
+  );
+  // Convert stray Unicode math symbols inside $...$ to clean KaTeX LaTeX
+  s = s
+    .replace(/−/g, "-")
+    .replace(/≥/g, " \\ge ")
+    .replace(/≤/g, " \\le ")
+    .replace(/≠/g, " \\neq ")
+    .replace(/≈/g, " \\approx ")
+    .replace(/±/g, " \\pm ")
+    .replace(/×/g, " \\times ")
+    .replace(/÷/g, " \\div ")
+    .replace(/·/g, " \\cdot ")
+    .replace(/∈/g, " \\in ")
+    .replace(/∉/g, " \\notin ")
+    .replace(/∞/g, "\\infty")
+    .replace(/∑/g, "\\sum")
+    .replace(/∏/g, "\\prod")
+    .replace(/∫/g, "\\int")
+    .replace(/√\(([^)]+)\)/g, "\\sqrt{$1}")
+    .replace(/√([0-9A-Za-z]+)/g, "\\sqrt{$1}")
+    .replace(/α/g, "\\alpha")
+    .replace(/β/g, "\\beta")
+    .replace(/γ/g, "\\gamma")
+    .replace(/δ/g, "\\delta")
+    .replace(/Δ/g, "\\Delta")
+    .replace(/θ/g, "\\theta")
+    .replace(/λ/g, "\\lambda")
+    .replace(/μ/g, "\\mu")
+    .replace(/π/g, "\\pi")
+    .replace(/σ/g, "\\sigma")
+    .replace(/ω/g, "\\omega")
+    .replace(/Ω/g, "\\Omega")
+    .replace(/°/g, "^\\circ");
+  return s.replace(/\s{2,}/g, " ").trim();
+}
+
+function normalizeLatexMathText(raw: string): string {
+  let text = String(raw || "").replace(/\r\n?/g, "\n");
+  if (!text.trim()) return "";
+
+  // Standardize \( ... \) and \[ ... \] to inline $...$ (single-dollar KaTeX format for GuideExam)
+  text = text
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_, inner: string) => `$${cleanInsideLatexMath(inner)}$`)
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_, inner: string) => `$${cleanInsideLatexMath(inner)}$`);
+
+  // Process existing $...$ / $$...$$ segments vs plain text segments safely
+  const parts = text.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+?\$)/g);
+  const rebuilt = parts.map((segment) => {
+    if (segment.startsWith("$$") && segment.endsWith("$$") && segment.length > 4) {
+      return `$${cleanInsideLatexMath(segment.slice(2, -2))}$`;
+    }
+    if (segment.startsWith("$") && segment.endsWith("$") && segment.length > 2) {
+      return `$${cleanInsideLatexMath(segment.slice(1, -1))}$`;
+    }
+
+    // Plain text segment outside $...$: repair any stray Unicode superscript/subscript tokens
+    let plain = segment;
+    // e.g. ¹⁸C_{r-2} or ¹⁸C₁₃ or ⁿCᵣ
+    plain = plain.replace(
+      new RegExp(`([${SUP_CLASS}]+)([CP])(?:_\\{([^}]+)\\}|_([A-Za-z0-9+-]+)|([${SUB_CLASS}]+))`, "g"),
+      (_, sup: string, letter: string, subBrace?: string, subAscii?: string, subUni?: string) => {
+        const nVal = decodeUnicodeMap(sup, UNICODE_SUP_MAP);
+        const rVal = subBrace || subAscii || (subUni ? decodeUnicodeMap(subUni, UNICODE_SUB_MAP) : "");
+        return `\${}^{${nVal}}${letter}_{${rVal}}\$`;
+      }
+    );
+    // e.g. x⁷, 2⁵⁰, a₁, a₁², (5+x)⁴
+    plain = plain.replace(
+      new RegExp(`([A-Za-z0-9)])([${SUB_CLASS}]+)?([${SUP_CLASS}]+)`, "g"),
+      (_, base: string, subUni?: string, supUni?: string) => {
+        const subPart = subUni ? `_{${decodeUnicodeMap(subUni, UNICODE_SUB_MAP)}}` : "";
+        const supDec = supUni ? decodeUnicodeMap(supUni, UNICODE_SUP_MAP) : "";
+        const supPart = supDec ? (supDec.length === 1 ? `^${supDec}` : `^{${supDec}}`) : "";
+        return `$${base}${subPart}${supPart}$`;
+      }
+    );
+    plain = plain.replace(
+      new RegExp(`([A-Za-z])([${SUB_CLASS}]+)`, "g"),
+      (_, base: string, subUni: string) => {
+        const subDec = decodeUnicodeMap(subUni, UNICODE_SUB_MAP);
+        return `$${base}${subDec.length === 1 ? `_${subDec}` : `_{${subDec}}`}$`;
+      }
+    );
+    // Stray √2 or √(x³-1) outside $...$
+    plain = plain.replace(/√\(([^)]+)\)/g, (_, inner: string) => `$\\sqrt{${cleanInsideLatexMath(inner)}}$`);
+    plain = plain.replace(/√(\d+|[A-Za-z])/g, (_, inner: string) => `$\\sqrt{${inner}}$`);
+    return plain;
+  });
+
+  return rebuilt.join("");
+}
+
+function normalizeSpecialQuestionFormat(rawQuestion: string): string {
+  let text = normalizeLatexMathText(String(rawQuestion || ""))
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t+/g, " ")
+    .split("\n")
+    .map((line) => line.replace(/[ \u00A0]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (!text) return "";
+
+  // 1. Assertion (A) / Reason (R) — strictly separate lines & exact labels
+  const hasAssertionReason =
+    /(?:^|\s)Assertion\s*(?:\(\s*A\s*\))?\s*:/i.test(text) &&
+    /(?:^|\s)Reason\s*(?:\(\s*R\s*\))?\s*:/i.test(text);
+  if (hasAssertionReason) {
+    text = text
+      .replace(/Assertion\s*(?:\(\s*A\s*\))?\s*:\s*/gi, "Assertion (A): ")
+      .replace(/Reason\s*(?:\(\s*R\s*\))?\s*:\s*/gi, "Reason (R): ")
+      .replace(/([^\n])\s*(Assertion \(A\): )/g, "$1\n$2")
+      .replace(/([^\n])\s*(Reason \(R\): )/g, "$1\n$2")
+      .replace(
+        /([^\n])\s*((?:In the light of the above statements|Choose the correct answer|Select the correct option)[^\n]*)/gi,
+        "$1\n$2"
+      );
+  }
+
+  // 2. Statement I / Statement II — strictly separate lines & exact labels
+  const hasStatements =
+    /(?:^|\s)Statement[\s\-]*(?:I(?!I)|1)\s*:/i.test(text) &&
+    /(?:^|\s)Statement[\s\-]*(?:II|2)\s*:/i.test(text);
+  if (hasStatements) {
+    text = text
+      .replace(/Statement[\s\-]*(?:II|2)\s*:\s*/gi, "Statement II: ")
+      .replace(/Statement[\s\-]*(?:I(?!I)|1)\s*:\s*/gi, "Statement I: ")
+      .replace(/([^\n])\s*(Statement I: )/g, "$1\n$2")
+      .replace(/([^\n])\s*(Statement II: )/g, "$1\n$2")
+      .replace(
+        /([^\n])\s*((?:In the light of the above statements|Choose the correct answer|Select the correct option)[^\n]*)/gi,
+        "$1\n$2"
+      );
+  }
+
+  // 3. Match the following (List-I / List-II) — guarantee valid Markdown table with |---|---|
+  if (/\|\s*(?:List[\s\-]*I|Column[\s\-]*I)\s*\|\s*(?:List[\s\-]*II|Column[\s\-]*II)\s*\|/i.test(text)) {
+    // Ensure table header starts on its own line
+    text = text.replace(
+      /([^\n])\s*(\|\s*(?:List[\s\-]*I|Column[\s\-]*I)\s*\|\s*(?:List[\s\-]*II|Column[\s\-]*II)\s*\|)/gi,
+      "$1\n$2"
+    );
+    // Ensure trailing prompt starts on its own line after last pipe
+    text = text.replace(
+      /(\|)\s*((?:Choose the correct answer|Select the correct|Match the correct)[^\n]*)/gi,
+      "$1\n$2"
+    );
+
+    const rawLines = text.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+    const fixedLines: string[] = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      let line = rawLines[i];
+      const isHeader = /^\|\s*(?:List[\s\-]*I|Column[\s\-]*I)\s*\|\s*(?:List[\s\-]*II|Column[\s\-]*II)\s*\|$/i.test(line);
+      if (isHeader) {
+        // Standardize header to | List-I | List-II |
+        line = "| List-I | List-II |";
+        fixedLines.push(line);
+        const nextLine = rawLines[i + 1] || "";
+        const hasDivider = /^\|\s*:?-{2,}:?\s*\|\s*:?-{2,}:?\s*\|$/.test(nextLine);
+        if (!hasDivider) {
+          fixedLines.push("|---|---|");
+        }
+      } else {
+        fixedLines.push(line);
+      }
+    }
+    text = fixedLines.join("\n");
+  }
+
+  // 4. Bold emphasis words (NOT, EXCEPT, INCORRECT) in Question stem
+  // Avoid double-wrapping existing **WORD** and avoid logic gates like "NOT gate"
+  text = text.replace(
+    /(?<!\*)\b(NOT(?!\s+gate\b)|EXCEPT|INCORRECT)\b(?!\*)/g,
+    "**$1**"
+  );
+
+  return text
+    .split("\n")
+    .map((line) => line.replace(/[ \u00A0]+$/g, ""))
+    .join("\n")
+    .trim();
+}
+
+interface VerifiedAuditItem {
+  Question_ID: string;
+  cleanExplanation: string;
+  formulaNote?: string;
+  verifiedCorrectAns: "A" | "B" | "C" | "D";
+  matchesExactOption: boolean;
+  auditWarning?: string;
+}
+
+async function verifyExtractedQuestionsInBatches(args: {
+  questions: Array<Partial<QuestionRow>>;
+  course: string;
+  subject: string;
+  provider: AiProviderChoice;
+}): Promise<{
+  questions: Array<Partial<QuestionRow>>;
+  updatedKeysCount: number;
+  flaggedCount: number;
+  usedProvider: "gemini" | "openai";
+}> {
+  const enRows = args.questions.filter(
+    (q) => q && String(q.Question || "").trim() && q.Language !== "hi"
+  );
+  if (enRows.length === 0) {
+    return {
+      questions: args.questions,
+      updatedKeysCount: 0,
+      flaggedCount: 0,
+      usedProvider: args.provider === "openai" ? "openai" : "gemini",
+    };
+  }
+
+  const resolvedCourse = args.course || "JEE Main";
+  const resolvedSubject = args.subject || "Physics";
+  const verifierSystemInstruction = `You are a senior ${resolvedCourse} ${resolvedSubject} professor performing an independent, zero-tolerance answer-key and solution audit.
+For EVERY question given to you:
+1. INDEPENDENTLY SOLVE FROM FIRST PRINCIPLES BEFORE CHOOSING THE ANSWER:
+   - Never copy the draft Correct_Ans blindly, NEVER guess randomly, and NEVER default to "A".
+   - Carefully check EVERY physical law, mathematical step, unit conversion, sign convention, and significant-figure rule:
+     * Significant figures: multiplication/division keeps the fewest significant figures from the input data (e.g., $6\\text{ cm}$ has 1 s.f. -> $2 \\times 10^2\\text{ cm}^3$).
+     * Screw gauge / vernier caliper: positive zero error is SUBTRACTED; negative zero error is ADDED.
+     * Error propagation: distinguish absolute error $\\Delta X$, relative error $\\frac{\\Delta X}{X}$, and percentage error $\\frac{\\Delta X}{X} \\times 100\\%$ (never mislabel $\\frac{\\Delta R_p}{R_p^2}$ as relative error).
+     * Experiments: resonance tube first resonance $\\ell_1 + e = \\frac{\\lambda}{4}$ with end correction $e = 0.3d$ (subtract $0.3d$ to get $\\ell_1$); tuning fork held with one prong below the other vibrates along the tube axis; travelling microscope $n = \\frac{\\text{real depth}}{\\text{apparent depth}}$; convex lens $u$–$v$ curve intersects $u = v$ at $(2f, 2f)$; simple pendulum total time $t$ for $N$ oscillations is $t$, NOT period $T = t/N$; Searle's apparatus $\\frac{\\Delta Y}{Y} = 2\\frac{\\Delta d}{d} + \\frac{\\Delta l}{l}$ (plus any other measured terms).
+     * Algebra, calculus, binomial theorem, limits, signs, and units.
+2. WRITE \`cleanExplanation\` FIRST (STRICT PUBLICATION QUALITY):
+   - Use strict KaTeX-compatible inline \`$...$\` LaTeX for EVERY equation, number with exponent, fraction, radical, symbol, and unit (ZERO Unicode superscripts/subscripts like \`²\`, \`³\`, \`¹⁸\`, \`₁\`, \`₂\`).
+   - Output ONLY the clean, final, step-by-step derivation (3–6 concise lines) ending with the exact matching option letter.
+   - STRICTLY PROHIBITED in \`cleanExplanation\`: any rough working, self-doubt, or scratchpad notes such as "Wait...", "Recalculating...", "Re-check", "Correction", "Let's check", "calculation error", or "based on specific context".
+3. SET \`verifiedCorrectAns\` STRICTLY AFTER SOLVING:
+   - Must be single uppercase "A", "B", "C", or "D" matching the EXACT option containing your final calculated answer.
+4. FLAG SOURCE ERRORS HONESTLY:
+   - If NONE of Option_A..Option_D matches your rigorously verified result (e.g. printed options have a typo/wrong value), OR if there is a clear sign/data contradiction between the Question stem and all 4 options (e.g. a stray minus sign in the question when all options are positive), set \`matchesExactOption\` to \`false\` and write a concise 1-sentence \`auditWarning\` stating the exact computed result and discrepancy.
+   - If one of Option_A..Option_D cleanly matches your verified answer and the question has no contradiction, set \`matchesExactOption\` to \`true\` and \`auditWarning\` to \`""\`.`;
+
+  const VERIFY_BATCH_SIZE = 5;
+  const batches: Array<Array<Partial<QuestionRow>>> = [];
+  for (let i = 0; i < enRows.length; i += VERIFY_BATCH_SIZE) {
+    batches.push(enRows.slice(i, i + VERIFY_BATCH_SIZE));
+  }
+
+  let usedProvider: "gemini" | "openai" =
+    args.provider === "openai" ? "openai" : "gemini";
+  const auditByQid = new Map<string, VerifiedAuditItem>();
+
+  const runSingleVerifyBatch = async (
+    batch: Array<Partial<QuestionRow>>
+  ): Promise<void> => {
+    const payloadText = batch
+      .map(
+        (q) =>
+          `[${q.Question_ID}]
+Question: ${q.Question || ""}
+Option_A: ${q.Option_A || ""}
+Option_B: ${q.Option_B || ""}
+Option_C: ${q.Option_C || ""}
+Option_D: ${q.Option_D || ""}
+Draft_Ans (DO NOT TRUST BLINDLY): ${q.Correct_Ans || ""}`
+      )
+      .join("\n\n---\n\n");
+
+    const userPrompt = `Independently solve and verify every one of these ${batch.length} ${resolvedCourse} ${resolvedSubject} questions from first principles. Output clean LaTeX explanations (no rough working) BEFORE verifiedCorrectAns:\n\n${payloadText}`;
+
+    const runGeminiBatch = async () => {
+      const ai = getAiClient();
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          contents: userPrompt,
+          config: {
+            systemInstruction: verifierSystemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                verifications: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      Question_ID: { type: Type.STRING },
+                      cleanExplanation: { type: Type.STRING },
+                      formulaNote: { type: Type.STRING },
+                      verifiedCorrectAns: { type: Type.STRING },
+                      matchesExactOption: { type: Type.BOOLEAN },
+                      auditWarning: { type: Type.STRING },
+                    },
+                    propertyOrdering: [
+                      "Question_ID",
+                      "cleanExplanation",
+                      "formulaNote",
+                      "verifiedCorrectAns",
+                      "matchesExactOption",
+                      "auditWarning",
+                    ],
+                    required: [
+                      "Question_ID",
+                      "cleanExplanation",
+                      "verifiedCorrectAns",
+                      "matchesExactOption",
+                    ],
+                  },
+                },
+              },
+              required: ["verifications"],
+            },
+          },
+        },
+        { preferredThinking: ThinkingLevel.HIGH }
+      );
+      return safeParseJsonObject(response.text ?? "{}");
+    };
+
+    const runOpenAiBatch = async () => {
+      return callOpenAiExtract({
+        systemInstruction: verifierSystemInstruction,
+        userPrompt,
+        files: [],
+        jsonShapeHint:
+          'Return strictly a JSON object matching {"verifications": [{"Question_ID": "Q001", "cleanExplanation": "...", "formulaNote": "...", "verifiedCorrectAns": "B", "matchesExactOption": true, "auditWarning": ""}]}. Always write cleanExplanation BEFORE verifiedCorrectAns.',
+      });
+    };
+
+    let parsed: Record<string, unknown> = {};
+    try {
+      if (args.provider === "openai") {
+        parsed = await runOpenAiBatch();
+        usedProvider = "openai";
+      } else if (args.provider === "gemini") {
+        parsed = await runGeminiBatch();
+        usedProvider = "gemini";
+      } else if (hasGeminiKey()) {
+        try {
+          parsed = await runGeminiBatch();
+          usedProvider = "gemini";
+        } catch (err) {
+          if (hasOpenAiKey()) {
+            parsed = await runOpenAiBatch();
+            usedProvider = "openai";
+          } else {
+            throw err;
+          }
+        }
+      } else if (hasOpenAiKey()) {
+        parsed = await runOpenAiBatch();
+        usedProvider = "openai";
+      }
+    } catch {
+      // Non-fatal: if a verification batch fails, keep original rows untouched
+      return;
+    }
+
+    const items = Array.isArray(parsed.verifications)
+      ? (parsed.verifications as Array<Partial<VerifiedAuditItem>>)
+      : [];
+    for (const item of items) {
+      const qid = String(item?.Question_ID || "").trim();
+      if (!qid) continue;
+      const ansRaw = String(item.verifiedCorrectAns || "")
+        .trim()
+        .toUpperCase()
+        .replace(/[^ABCD]/g, "")
+        .slice(0, 1);
+      const validAns: "A" | "B" | "C" | "D" | null =
+        ansRaw === "A" || ansRaw === "B" || ansRaw === "C" || ansRaw === "D"
+          ? ansRaw
+          : null;
+      if (!validAns) continue;
+      auditByQid.set(qid, {
+        Question_ID: qid,
+        cleanExplanation: normalizeLatexMathText(
+          String(item.cleanExplanation || "")
+        ).trim(),
+        formulaNote: String(item.formulaNote || "").trim(),
+        verifiedCorrectAns: validAns,
+        matchesExactOption: item.matchesExactOption !== false,
+        auditWarning: String(item.auditWarning || "").trim(),
+      });
+    }
+  };
+
+  // Run verification batches 2 at a time for speed + rate-limit safety
+  const CONCURRENCY = 2;
+  for (let i = 0; i < batches.length; i += CONCURRENCY) {
+    await Promise.all(
+      batches.slice(i, i + CONCURRENCY).map((b) => runSingleVerifyBatch(b))
+    );
+  }
+
+  let updatedKeysCount = 0;
+  let flaggedCount = 0;
+
+  const updatedQuestions = args.questions.map((q) => {
+    const qid = String(q.Question_ID || "").trim();
+    const audit = qid ? auditByQid.get(qid) : undefined;
+    if (!audit) return q;
+
+    const prevAns = q.Correct_Ans;
+    if (q.Language !== "hi" && prevAns !== audit.verifiedCorrectAns) {
+      updatedKeysCount++;
+    }
+    const warningText =
+      !audit.matchesExactOption || audit.auditWarning
+        ? audit.auditWarning ||
+          "Answer-key audit: Computed result may not match any printed option — please review this question and its options."
+        : "";
+    if (q.Language !== "hi" && warningText) {
+      flaggedCount++;
+    }
+
+    // For bilingual Hindi partner rows, sync Correct_Ans & auditWarning while keeping Hindi explanation intact
+    if (q.Language === "hi") {
+      return {
+        ...q,
+        Correct_Ans: audit.verifiedCorrectAns,
+        auditWarning: warningText || undefined,
+      };
+    }
+
+    return {
+      ...q,
+      Correct_Ans: audit.verifiedCorrectAns,
+      Explanation: audit.cleanExplanation || q.Explanation,
+      formulaNote: audit.formulaNote || q.formulaNote,
+      auditWarning: warningText || undefined,
+    };
+  });
+
+  return {
+    questions: updatedQuestions,
+    updatedKeysCount,
+    flaggedCount,
+    usedProvider,
+  };
+}
+
 async function runUniversalPhysicsExtraction(args: {
   files: Array<{ base64: string; mimeType: string; name?: string }>;
   rawText?: string;
@@ -1160,21 +1654,43 @@ Convert EVERY ${resolvedSubject} MCQ visible across ALL pages of the uploaded PD
 3. LANGUAGE MODE (${isBilingual ? "Bilingual en + hi" : "en ONLY"}):
    - ${
      isBilingual
-       ? `Output TWO consecutive rows for EVERY question sharing the EXACT same Question_ID: first row with Language = "en" (English), second row with Language = "hi" (accurate JEE Main Hindi translation with clean Unicode math). Both rows share the exact same Image_File / Opt*_Image_File filenames.`
+       ? `Output TWO consecutive rows for EVERY question sharing the EXACT same Question_ID: first row with Language = "en" (English), second row with Language = "hi" (accurate JEE Main Hindi translation keeping all math expressions in $...$ LaTeX). Both rows share the exact same Image_File / Opt*_Image_File filenames.`
        : `Output ONE row per question with Language = "en".`
    }
 4. STRICT DIFFICULTY LOCK:
    - Difficulty must be strictly "Easy", "Medium", or "Hard".
    - ${difficultyInstruction}
-5. DATABASE & DIAGRAM SPEC RULES (DO NOT OUTPUT RAW <svg> XML HERE):
+5. DATABASE, LATEX EQUATIONS & DIAGRAM SPEC RULES (CRITICAL — DO NOT OUTPUT RAW <svg> XML HERE):
    - NEVER put raw <svg> or HTML markup inside Question, Option_A..Option_D, or Explanation.
    - Keep Option_A..Option_D faithful and under 190 characters, and Explanation crisp & clear (3–5 lines with key formula/theorem + substitution/derivation + final answer).
+   - **MANDATORY LATEX FORMAT FOR ALL EQUATIONS & MATH SYMBOLS (Question, Option_A..Option_D, Explanation):**
+     * Wrap EVERY mathematical expression, equation, formula, variable with exponent/subscript, fraction, binomial coefficient, radical, summation, product, integral, limit, matrix, vector, set notation, Greek letter, and inequality in inline LaTeX delimiters \`$...$\` (single dollar signs).
+     * **NEVER** use Unicode superscripts/subscripts (\`²\`, \`³\`, \`¹⁸\`, \`₁\`, \`₂\`, \`⁻⁶\`, \`ⁿ\`, \`ᵣ\`) or bare un-delimited ASCII/LaTeX like \`x^2\`, \`T_{r+1}\`, \`¹⁸C_r-2\`, \`(2x - 1/x)^n\`, \`Σ_{k=0}^{4}\`, or \`2√2 - 5\`!
+     * **NEVER** turn vertical binomial notation into a slash fraction like \`(99/97)\` or \`(50/0)\` — ALWAYS write \`$\\binom{99}{97}$\` (or \`\${}^{18}C_{r-2}\$\` when printed as \`¹⁸C_{r-2}\`).
+     * Use clean KaTeX-compatible LaTeX inside \`$...$\`:
+       - Powers & fractions: \`$x^7$\`, \`$\\left(2 + \\frac{x}{3}\\right)^n$\`, \`$\\left(2x - \\frac{1}{x}\\right)^n$\`, \`$\\frac{2^{n-1}}{n!}$\`
+       - Combinations & terms: \`\${}^{18}C_{r-2} + 2 \\cdot {}^{18}C_{r-1} + {}^{18}C_r \\ge {}^{20}C_{13}\$\`, \`$T_{r+1} = {}^{n}C_r (2x)^{n-r} \\left(-\\frac{1}{x}\\right)^r$\`
+       - Summations, roots & sets: \`$\\sum_{k=0}^{4} \\frac{5^{4-k}}{(4-k)!} \\cdot \\frac{x^k}{k!} = \\frac{8}{3}$\`, \`$2\\sqrt{2} - 5$\`, \`$(\\sqrt{2}+1)^6$\`, \`$k \\in \\mathbb{R}^+$\`, \`$3 \\cdot 6^{10}$\`
+     * Keep normal English prose OUTSIDE \`$...$\`, ensure every \`$\` delimiter is properly paired/closed, and NEVER use \`$\` for currency (write \`₹\` or \`Rs.\`).
    - If a question has a figure/graph/curve/geometry/circuit/diagram, set Image_File to "<Question_ID>.svg" (e.g. "${firstId}.svg") AND add an entry to "diagramSpecs" with that exact filename and a concise 1–2 sentence visual description of the figure (axes, curves, shaded regions, components, labels, values, arrows).
    - If options A–D are diagrams/graphs, set Option_A..Option_D to short labels like "Graph (A)".."Graph (D)" (or "Figure (A)".."Figure (D)"), set OptA_Image_File..OptD_Image_File to "<Question_ID>_A.svg".."<Question_ID>_D.svg", AND include all 4 entries in "diagramSpecs".
    - If a question has NO figure, leave Image_File and Opt*_Image_File as "".
-   - Use clean Unicode math notation (∫, ∑, ∞, ∈, ∪, ∩, ≤, ≥, ≠, π, θ, Ω, μ, Δ, ±, ×, −, °, √, superscripts ⁻⁶, ², ³, ⁻¹, subscripts ₁, ₂).
 6. MANDATORY ${resolvedSubject.toUpperCase()} ANALYSIS & ANSWER KEY VERIFICATION:
-   - Independently analyze and solve every problem from first principles to give the exact verified Correct_Ans ("A", "B", "C", or "D"), original sourceRef (e.g. "Q1", "Q2", ... "Q20"), and formulaNote (key equation/theorem used).`;
+   - Independently analyze and solve every problem from first principles to give the exact verified Correct_Ans ("A", "B", "C", or "D"), original sourceRef (e.g. "Q1", "Q2", ... "Q20"), and formulaNote (key equation/theorem used).
+   - **STRICT ACCURACY CHECK:** Before outputting each row, verify that \`Correct_Ans\` ("A", "B", "C", or "D") matches the EXACT Option cell containing your final calculated answer.
+   - **CLEAN EXPLANATION:** NEVER include thinking-out-loud scratchpad notes (such as "wait", "calculation error", "re-check", "correction") inside \`Explanation\`. Write only the clean, final, step-by-step LaTeX solution.
+7. MANDATORY SPECIAL QUESTION FORMATS (STRICT — APPLY WHENEVER SUCH A QUESTION APPEARS):
+   - **A) Assertion (A) / Reason (R) questions:**
+     Put Assertion and Reason EACH ON ITS OWN NEW LINE (using \\n), labelled EXACTLY "Assertion (A):" and "Reason (R):". NEVER put Assertion and Reason on the same line! Exact cell format:
+     Given below are two statements: one is labelled as Assertion (A) and the other is labelled as Reason (R).\\nAssertion (A): <assertion text>\\nReason (R): <reason text>\\nIn the light of the above statements, choose the correct answer from the options given below:
+   - **B) Statement I / Statement II questions:**
+     Put each statement ON ITS OWN NEW LINE (using \\n) inside the Question cell, labelled EXACTLY "Statement I:" and "Statement II:". Exact cell format:
+     Given below are two statements:\\nStatement I: <statement 1 text>\\nStatement II: <statement 2 text>\\nIn the light of the above statements, choose the correct answer from the options given below:
+   - **C) Match the following (List-I / List-II / Column-I / Column-II) questions:**
+     Put BOTH lists in ONE Markdown table inside the Question cell: header row "| List-I | List-II |", then MANDATORY separator line "|---|---|", then one row per pair. Each line starts and ends with "|". NEVER leave out "|---|---|" and NEVER type two separate "Column I:" and "Column II:" lists one below the other. Standardize left labels to (A)–(D) and right labels to (I)–(IV), and use the exact same labels in Option_A..Option_D (e.g., "A-IV, B-II, C-I, D-III"). Exact cell format:
+     Match List-I with List-II.\\n| List-I | List-II |\\n|---|---|\\n| (A) <item 1> | (I) <match 1> |\\n| (B) <item 2> | (II) <match 2> |\\n| (C) <item 3> | (III) <match 3> |\\n| (D) <item 4> | (IV) <match 4> |\\nChoose the correct answer from the options given below:
+   - **D) Bold emphasis words (NOT, EXCEPT, INCORRECT):**
+     Whenever a question stem emphasizes negative/qualifier words such as NOT, EXCEPT, or INCORRECT (bolded, underlined, or capitalized in the source, or the key negation in "Which of the following is NOT..."), wrap that word in double asterisks inside the Question cell: **NOT**, **EXCEPT**, **INCORRECT** (example: "Which of the following is **NOT** a brown alga?"). Do NOT wrap ordinary words or Option_A..Option_D text.`;
 
   const topicPromptPhrase = args.autoDetectTopic
     ? "auto-detecting the exact JEE Main Topic from the 34 approved Physics & Mathematics chapters"
@@ -1272,8 +1788,8 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
                     Option_B: { type: Type.STRING },
                     Option_C: { type: Type.STRING },
                     Option_D: { type: Type.STRING },
-                    Correct_Ans: { type: Type.STRING },
                     Explanation: { type: Type.STRING },
+                    Correct_Ans: { type: Type.STRING },
                     Image_File: { type: Type.STRING },
                     OptA_Image_File: { type: Type.STRING },
                     OptB_Image_File: { type: Type.STRING },
@@ -1283,6 +1799,27 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
                     sourceRef: { type: Type.STRING },
                     formulaNote: { type: Type.STRING },
                   },
+                  propertyOrdering: [
+                    "Question_ID",
+                    "Topic",
+                    "Difficulty",
+                    "Language",
+                    "Question",
+                    "Option_A",
+                    "Option_B",
+                    "Option_C",
+                    "Option_D",
+                    "Explanation",
+                    "Correct_Ans",
+                    "Image_File",
+                    "OptA_Image_File",
+                    "OptB_Image_File",
+                    "OptC_Image_File",
+                    "OptD_Image_File",
+                    "Explanation_Image_File",
+                    "sourceRef",
+                    "formulaNote",
+                  ],
                   required: [
                     "Question_ID",
                     "Difficulty",
@@ -1292,8 +1829,8 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
                     "Option_B",
                     "Option_C",
                     "Option_D",
-                    "Correct_Ans",
                     "Explanation",
+                    "Correct_Ans",
                   ],
                 },
               },
@@ -1313,7 +1850,7 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
           },
         },
       },
-      { preferredThinking: ThinkingLevel.MEDIUM }
+      { preferredThinking: ThinkingLevel.HIGH }
     );
     return safeParseJsonObject(response.text ?? "{}");
   };
@@ -1473,6 +2010,12 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
 
       collectedQuestions.push({
         ...q,
+        Question: normalizeSpecialQuestionFormat(String(q.Question || "")),
+        Option_A: normalizeLatexMathText(String(q.Option_A || "")).replace(/[\r\n\t]+/g, " ").trim(),
+        Option_B: normalizeLatexMathText(String(q.Option_B || "")).replace(/[\r\n\t]+/g, " ").trim(),
+        Option_C: normalizeLatexMathText(String(q.Option_C || "")).replace(/[\r\n\t]+/g, " ").trim(),
+        Option_D: normalizeLatexMathText(String(q.Option_D || "")).replace(/[\r\n\t]+/g, " ").trim(),
+        Explanation: normalizeLatexMathText(String(q.Explanation || "")).trim(),
         Course: resolvedCourse,
         Subject: args.autoDetectTopic
           ? getSubjectForTopic(String(q.Topic || exactRequestedTopic))
@@ -1535,20 +2078,32 @@ NOW scan ALL remaining pages and sections of the uploaded PDF/image(s) and extra
     }
   }
 
-  // PHASE 2: Generate crisp standalone SVGs in compact parallel batches for every diagram referenced
+  // PHASE 1B & PHASE 2 IN PARALLEL:
+  // - Phase 1B: Independent deep STEM answer-key & explanation verification pass (batches of 5 at HIGH thinking)
+  // - Phase 2: Generate crisp standalone SVGs in compact parallel batches for every diagram referenced
   const diagramSpecs = Array.from(collectedSpecsByFilename.values());
-  const generatedSvgs = await generateSvgsInBatches({
-    specs: diagramSpecs,
-    files: args.files,
-    provider: usedProvider,
-  });
+  const [verifiedOutcome, generatedSvgs] = await Promise.all([
+    verifyExtractedQuestionsInBatches({
+      questions: collectedQuestions,
+      course: resolvedCourse,
+      subject: resolvedSubject,
+      provider: usedProvider,
+    }),
+    generateSvgsInBatches({
+      specs: diagramSpecs,
+      files: args.files,
+      provider: usedProvider,
+    }),
+  ]);
+
+  const finalQuestions = verifiedOutcome.questions;
 
   return {
     detectedTopic: resolveDetectedTopic(
       detectedTopicRaw,
-      collectedQuestions[0]?.Topic
+      finalQuestions[0]?.Topic
     ),
-    questions: collectedQuestions,
+    questions: finalQuestions,
     svgs: generatedSvgs,
     usedProvider,
     passesRun,
@@ -1680,13 +2235,13 @@ function normalizeAndSequenceExtracted(args: {
       Topic: args.topic,
       Difficulty: diff,
       Language: lang,
-      Question: (item.Question || "").trim(),
-      Option_A: (item.Option_A || "").trim().slice(0, 190),
-      Option_B: (item.Option_B || "").trim().slice(0, 190),
-      Option_C: (item.Option_C || "").trim().slice(0, 190),
-      Option_D: (item.Option_D || "").trim().slice(0, 190),
+      Question: normalizeSpecialQuestionFormat(item.Question || ""),
+      Option_A: normalizeLatexMathText(item.Option_A || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 190),
+      Option_B: normalizeLatexMathText(item.Option_B || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 190),
+      Option_C: normalizeLatexMathText(item.Option_C || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 190),
+      Option_D: normalizeLatexMathText(item.Option_D || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 190),
       Correct_Ans: ans,
-      Explanation: (item.Explanation || "").trim(),
+      Explanation: normalizeLatexMathText(item.Explanation || "").trim(),
       Image_File: remapImg(item.Image_File),
       OptA_Image_File: remapImg(item.OptA_Image_File),
       OptB_Image_File: remapImg(item.OptB_Image_File),
@@ -4370,6 +4925,74 @@ async function startServer() {
           detectedTopic: enforcedTopic,
           questions: strictlyTaggedQuestions,
           nextGlobalStartId: adminSetRules.nextGlobalStartId,
+        });
+      } catch (error: unknown) {
+        res.status(503).json({ error: formatCleanApiError(error) });
+      }
+    }
+  );
+
+  // POST /api/verify-questions
+  // Independent deep STEM answer-key, clean LaTeX explanation, and option-consistency auditor
+  app.post(
+    "/api/verify-questions",
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const {
+          questions,
+          course = "JEE Main",
+          subject = "Physics",
+          provider = "auto",
+        } = req.body as {
+          questions?: Array<Partial<QuestionRow>>;
+          course?: string;
+          subject?: string;
+          provider?: AiProviderChoice;
+        };
+
+        if (!Array.isArray(questions) || questions.length === 0) {
+          res.status(400).json({ error: "No questions provided to verify." });
+          return;
+        }
+        if (questions.length > 60) {
+          res.status(400).json({
+            error: "Maximum 60 question rows can be audited at once.",
+          });
+          return;
+        }
+
+        // Normalize LaTeX + special formats first while strictly preserving Course/Subject/Topic/Difficulty
+        const preNormalized = questions.map((q) => ({
+          ...q,
+          Question: normalizeSpecialQuestionFormat(String(q.Question || "")),
+          Option_A: normalizeLatexMathText(String(q.Option_A || ""))
+            .replace(/[\r\n\t]+/g, " ")
+            .trim(),
+          Option_B: normalizeLatexMathText(String(q.Option_B || ""))
+            .replace(/[\r\n\t]+/g, " ")
+            .trim(),
+          Option_C: normalizeLatexMathText(String(q.Option_C || ""))
+            .replace(/[\r\n\t]+/g, " ")
+            .trim(),
+          Option_D: normalizeLatexMathText(String(q.Option_D || ""))
+            .replace(/[\r\n\t]+/g, " ")
+            .trim(),
+          Explanation: normalizeLatexMathText(String(q.Explanation || "")).trim(),
+        }));
+
+        const verified = await verifyExtractedQuestionsInBatches({
+          questions: preNormalized,
+          course: String(course || "JEE Main").trim().slice(0, 60),
+          subject: String(subject || "Physics").trim().slice(0, 60),
+          provider,
+        });
+
+        res.json({
+          questions: verified.questions,
+          updatedKeysCount: verified.updatedKeysCount,
+          flaggedCount: verified.flaggedCount,
+          usedProvider: verified.usedProvider,
         });
       } catch (error: unknown) {
         res.status(503).json({ error: formatCleanApiError(error) });

@@ -313,12 +313,12 @@ export function validateDataset(
     }
 
     const textFields: Array<{ key: keyof QuestionRow; maxLen: number }> = [
-      { key: "Question", maxLen: 1200 },
+      { key: "Question", maxLen: 2500 },
       { key: "Option_A", maxLen: 200 },
       { key: "Option_B", maxLen: 200 },
       { key: "Option_C", maxLen: 200 },
       { key: "Option_D", maxLen: 200 },
-      { key: "Explanation", maxLen: 1500 },
+      { key: "Explanation", maxLen: 2000 },
     ];
 
     for (const tf of textFields) {
@@ -340,6 +340,160 @@ export function validateDataset(
           message: `${tf.key} length (${val.length} chars) exceeds safe VARCHAR limit (${tf.maxLen}).`,
         });
       }
+    }
+
+    // Special question format checks (Assertion/Reason, Statement I/II, Match List-I/List-II)
+    const qText = String(q.Question || "").replace(/\r\n?/g, "\n");
+    const qLines = qText.split("\n");
+    if (
+      qLines.some(
+        (line) =>
+          /Assertion\s*(?:\(\s*A\s*\))?\s*:/i.test(line) &&
+          /Reason\s*(?:\(\s*R\s*\))?\s*:/i.test(line)
+      )
+    ) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Question",
+        severity: "warning",
+        message: `Put "Assertion (A):" and "Reason (R):" on separate lines inside the Question cell.`,
+      });
+    }
+    if (
+      qLines.some(
+        (line) =>
+          /Statement[\s\-]*(?:I(?!I)|1)\s*:/i.test(line) &&
+          /Statement[\s\-]*(?:II|2)\s*:/i.test(line)
+      )
+    ) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Question",
+        severity: "warning",
+        message: `Put "Statement I:" and "Statement II:" on separate lines inside the Question cell.`,
+      });
+    }
+    const hasPipeTable = qLines.some((line) =>
+      /^\|\s*(?:List[\s\-]*I|Column[\s\-]*I)\s*\|\s*(?:List[\s\-]*II|Column[\s\-]*II)\s*\|$/i.test(
+        line.trim()
+      )
+    );
+    const hasPipeDivider = qLines.some((line) =>
+      /^\|\s*:?-{2,}:?\s*\|\s*:?-{2,}:?\s*\|$/.test(line.trim())
+    );
+    if (hasPipeTable && !hasPipeDivider) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Question",
+        severity: "warning",
+        message: `Match-the-following table is missing the mandatory "|---|---|" separator line below "| List-I | List-II |".`,
+      });
+    } else if (
+      !hasPipeTable &&
+      /\bColumn[\s\-]*I\b/i.test(qText) &&
+      /\bColumn[\s\-]*II\b/i.test(qText)
+    ) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Question",
+        severity: "warning",
+        message: `Format Match-the-following as one Markdown table ("| List-I | List-II |" + "|---|---|"), not two separate Column I / Column II lists.`,
+      });
+    }
+
+    // LaTeX format checks across Question, Option_A..Option_D, and Explanation
+    const latexCheckFields: Array<keyof QuestionRow> = [
+      "Question",
+      "Option_A",
+      "Option_B",
+      "Option_C",
+      "Option_D",
+      "Explanation",
+    ];
+    for (const lf of latexCheckFields) {
+      const val = String(q[lf] || "");
+      if (!val) continue;
+      // Count unescaped $ signs (stripping $$ display pairs first)
+      const withoutDouble = val.replace(/\$\$/g, "");
+      const unescapedSingleDollars = (withoutDouble.match(/(?<!\\)\$/g) || [])
+        .length;
+      if (unescapedSingleDollars % 2 !== 0) {
+        issues.push({
+          rowNumber: rowNum,
+          questionId: q.Question_ID,
+          column: lf,
+          severity: "warning",
+          message: `Unbalanced '$' LaTeX delimiter in ${lf}. Ensure every equation is wrapped in matching $...$.`,
+        });
+      } else {
+        // Strip valid $...$ / $$...$$ blocks and check if raw LaTeX commands remain outside math mode
+        const outsideMath = val
+          .replace(/\$\$[\s\S]*?\$\$/g, " ")
+          .replace(/\$[^$\n]+?\$/g, " ");
+        if (
+          /\\(?:frac|sqrt|binom|sum|prod|int|left|right|ge|le|neq|cdot|times)\b/.test(
+            outsideMath
+          ) ||
+          /[A-Za-z0-9)\]}]\^\{[^}]+\}|[A-Za-z0-9)\]}]_\{[^}]+\}/.test(
+            outsideMath
+          )
+        ) {
+          issues.push({
+            rowNumber: rowNum,
+            questionId: q.Question_ID,
+            column: lf,
+            severity: "warning",
+            message: `Unwrapped LaTeX expression detected outside $...$ in ${lf}. Wrap math equations inside $...$.`,
+          });
+        }
+      }
+    }
+
+    // Flag rough-draft / scratchpad text leaked into Explanation
+    const expText = String(q.Explanation || "");
+    if (
+      /\b(?:wait[\s,.…]|recalculating|re-?check\b|calculation error|let me check|let's check|based on specific context|oops\b|correction:)/i.test(
+        expText
+      )
+    ) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Explanation",
+        severity: "warning",
+        message: `Explanation contains rough working / scratchpad wording. Keep only the clean final step-by-step solution.`,
+      });
+    }
+
+    // Surface independent answer-key / source-option audit alerts
+    if (q.auditWarning && q.auditWarning.trim()) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Correct_Ans",
+        severity: "warning",
+        message: q.auditWarning.trim(),
+      });
+    }
+
+    // Non-destructive topic sanity warning: Experiment-apparatus questions under "Physics and Measurement"
+    if (
+      q.Topic === "Physics and Measurement" &&
+      /\b(?:resonance\s+tube|travelling\s+microscope|traveling\s+microscope|searle'?s|meter\s+bridge|metre\s+bridge|post\s+office\s+box|potentiometer|u[\s\-–—]+v\s+(?:curve|graph|method)|sonometer|optical\s+bench|end\s+correction|tuning\s+fork)\b/i.test(
+        qText
+      )
+    ) {
+      issues.push({
+        rowNumber: rowNum,
+        questionId: q.Question_ID,
+        column: "Topic",
+        severity: "warning",
+        message: `Experiment-based apparatus question detected under 'Physics and Measurement' — verify whether it belongs under 'Experimental Skills' instead.`,
+      });
     }
 
     const imgFields: Array<keyof QuestionRow> = [
@@ -416,6 +570,16 @@ export function formatFilenameForMode(
   return `${base}.${diagramFormat}`;
 }
 
+function preserveMultilineCell(raw: string): string {
+  return String(raw || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t+/g, " ")
+    .split("\n")
+    .map((line) => line.replace(/[ \u00A0]+$/g, ""))
+    .join("\n")
+    .trim();
+}
+
 export function buildRowsForExport(
   questions: QuestionRow[],
   diagramFormat: DiagramFormat
@@ -428,13 +592,13 @@ export function buildRowsForExport(
     q.Topic,
     q.Difficulty,
     q.Language,
-    q.Question.replace(/[\r\n\t]+/g, " ").trim(),
+    preserveMultilineCell(q.Question),
     q.Option_A.replace(/[\r\n\t]+/g, " ").trim(),
     q.Option_B.replace(/[\r\n\t]+/g, " ").trim(),
     q.Option_C.replace(/[\r\n\t]+/g, " ").trim(),
     q.Option_D.replace(/[\r\n\t]+/g, " ").trim(),
     q.Correct_Ans,
-    q.Explanation.replace(/[\r\n\t]+/g, " ").trim(),
+    preserveMultilineCell(q.Explanation),
     formatFilenameForMode(q.Image_File, diagramFormat),
     formatFilenameForMode(q.OptA_Image_File, diagramFormat),
     formatFilenameForMode(q.OptB_Image_File, diagramFormat),
@@ -445,13 +609,20 @@ export function buildRowsForExport(
   ]);
 }
 
+function escapeTsvCell(val: string): string {
+  if (/[\n\r\t"]/.test(val)) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
 export function buildTsvString(
   questions: QuestionRow[],
   diagramFormat: DiagramFormat,
   includeHeader = true
 ): string {
   const rows = buildRowsForExport(questions, diagramFormat);
-  const lines = rows.map((r) => r.join("\t"));
+  const lines = rows.map((r) => r.map(escapeTsvCell).join("\t"));
   if (includeHeader) {
     return [EXCEL_HEADERS.join("\t"), ...lines].join("\n");
   }

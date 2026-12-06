@@ -99,6 +99,10 @@ import {
 import { AuthGate } from "./components/AuthGate";
 import { AdminTeamPanel } from "./components/AdminTeamPanel";
 import { ContributorPanel } from "./components/ContributorPanel";
+import {
+  hasSpecialQuestionFormatting,
+  QuestionFormatPreview,
+} from "./components/QuestionFormatPreview";
 
 type ActiveTab =
   | "team-admin"
@@ -437,6 +441,7 @@ export default function App() {
 
   // Universal Multi-File PDF / Image Extraction States
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
+  const [isVerifyingKeys, setIsVerifyingKeys] = useState<boolean>(false);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [rawPasteInput, setRawPasteInput] = useState<string>("");
   const [uploadedFiles, setUploadedFiles] = useState<UploadedSourceFile[]>([]);
@@ -1655,6 +1660,7 @@ export default function App() {
             sourceRef:
               item.sourceRef || `SRC-${String(index + 1).padStart(2, "0")}`,
             formulaNote: item.formulaNote || "",
+            auditWarning: item.auditWarning || undefined,
           };
         }
       );
@@ -2175,6 +2181,77 @@ export default function App() {
     setSelectedQid(
       reseq.questions[reseq.questions.length - 1]?.Question_ID || startId
     );
+  };
+
+  const handleVerifyQuestionKeys = async () => {
+    if (questions.length === 0 || isVerifyingKeys || isExtracting) return;
+    setIsVerifyingKeys(true);
+    setExtractError(null);
+    setAccumulationNotice(
+      `Auditing ${uniqueCount} question(s) from first principles (verifying answer keys, formulas & LaTeX)...`
+    );
+    try {
+      const res = await authFetch("/api/verify-questions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          questions,
+          course: currentCourse,
+          subject: currentSubject,
+          provider: aiProvider,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Answer-key audit failed");
+      }
+      if (Array.isArray(data.questions) && data.questions.length > 0) {
+        const verifiedMap = new Map<string, Partial<QuestionRow>>();
+        for (const item of data.questions as Array<Partial<QuestionRow>>) {
+          if (item.Question_ID) {
+            verifiedMap.set(`${item.Question_ID}::${item.Language || "en"}`, item);
+          }
+        }
+        // Strictly preserve Course, Subject, Topic, Difficulty, and Question_ID while applying verified keys & clean LaTeX
+        setQuestions((prev) =>
+          prev.map((row) => {
+            const matched = verifiedMap.get(`${row.Question_ID}::${row.Language}`);
+            if (!matched) return row;
+            const validAns: "A" | "B" | "C" | "D" =
+              matched.Correct_Ans === "A" ||
+              matched.Correct_Ans === "B" ||
+              matched.Correct_Ans === "C" ||
+              matched.Correct_Ans === "D"
+                ? matched.Correct_Ans
+                : row.Correct_Ans;
+            return {
+              ...row,
+              Question: matched.Question || row.Question,
+              Option_A: (matched.Option_A || row.Option_A).slice(0, 190),
+              Option_B: (matched.Option_B || row.Option_B).slice(0, 190),
+              Option_C: (matched.Option_C || row.Option_C).slice(0, 190),
+              Option_D: (matched.Option_D || row.Option_D).slice(0, 190),
+              Correct_Ans: validAns,
+              Explanation: matched.Explanation || row.Explanation,
+              formulaNote: matched.formulaNote || row.formulaNote,
+              auditWarning: matched.auditWarning || undefined,
+            };
+          })
+        );
+      }
+      const updatedCount = Number(data.updatedKeysCount || 0);
+      const flaggedCount = Number(data.flaggedCount || 0);
+      setAccumulationNotice(
+        `Answer-key audit complete (${(data.usedProvider || aiProvider).toUpperCase()}): ${updatedCount} answer key(s) corrected · ${flaggedCount} source-option alert(s) flagged.`
+      );
+    } catch (err: unknown) {
+      setExtractError(
+        err instanceof Error ? err.message : "Failed to verify answer keys"
+      );
+      setAccumulationNotice(null);
+    } finally {
+      setIsVerifyingKeys(false);
+    }
   };
 
   const handleDeleteQuestion = (qid: string) => {
@@ -3666,6 +3743,24 @@ export default function App() {
                     </div>
                     <button
                       type="button"
+                      onClick={() => void handleVerifyQuestionKeys()}
+                      disabled={
+                        questions.length === 0 || isVerifyingKeys || isExtracting
+                      }
+                      title="Independently re-solve every question from first principles, fix wrong answer keys, clean rough explanations, and flag broken options"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 ${
+                          isVerifyingKeys ? "animate-pulse" : ""
+                        }`}
+                      />
+                      <span>
+                        {isVerifyingKeys ? "Verifying Keys..." : "Audit & Verify Keys"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleAddBlankQuestion}
                       disabled={uniqueCount >= targetSetSize}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -3786,7 +3881,14 @@ export default function App() {
                                 {maxOptLen} / 200 ch
                               </td>
                               <td className="py-2.5 px-3 font-mono font-bold text-center text-slate-900">
-                                {q.Correct_Ans}
+                                <span className="inline-flex items-center gap-1">
+                                  <span>{q.Correct_Ans}</span>
+                                  {q.auditWarning && (
+                                    <span title={q.auditWarning}>
+                                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                                    </span>
+                                  )}
+                                </span>
                               </td>
                               <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
                                 {linkedFiles.length > 0
@@ -3827,12 +3929,47 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="flex flex-col gap-1">
+                  {activeQuestion.auditWarning && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 flex items-start justify-between gap-2 text-xs text-amber-950">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold text-amber-900">
+                            Answer-Key / Source Audit Alert
+                          </div>
+                          <p className="text-[11px] leading-relaxed mt-0.5">
+                            {activeQuestion.auditWarning}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setQuestions((prev) =>
+                            prev.map((q) =>
+                              q.Question_ID === activeQuestion.Question_ID
+                                ? { ...q, auditWarning: undefined }
+                                : q
+                            )
+                          )
+                        }
+                        className="text-[11px] text-amber-700 hover:text-amber-950 underline shrink-0 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-1.5">
                     <label className="text-xs font-medium text-slate-600">
                       Col H: Question Stem
                     </label>
                     <textarea
-                      rows={3}
+                      rows={
+                        hasSpecialQuestionFormatting(activeQuestion.Question)
+                          ? 6
+                          : 3
+                      }
                       value={activeQuestion.Question}
                       onChange={(e) =>
                         handleUpdateQuestionField(
@@ -3842,8 +3979,28 @@ export default function App() {
                           e.target.value
                         )
                       }
-                      className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                      className="px-3 py-2 text-xs font-mono leading-relaxed bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
                     />
+                    {(hasSpecialQuestionFormatting(activeQuestion.Question) ||
+                      hasSpecialQuestionFormatting(activeQuestion.Option_A) ||
+                      hasSpecialQuestionFormatting(activeQuestion.Option_B) ||
+                      hasSpecialQuestionFormatting(activeQuestion.Option_C) ||
+                      hasSpecialQuestionFormatting(activeQuestion.Option_D) ||
+                      hasSpecialQuestionFormatting(
+                        activeQuestion.Explanation
+                      )) && (
+                      <QuestionFormatPreview
+                        text={activeQuestion.Question}
+                        options={{
+                          A: activeQuestion.Option_A,
+                          B: activeQuestion.Option_B,
+                          C: activeQuestion.Option_C,
+                          D: activeQuestion.Option_D,
+                        }}
+                        correctAns={activeQuestion.Correct_Ans}
+                        explanation={activeQuestion.Explanation}
+                      />
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5">
